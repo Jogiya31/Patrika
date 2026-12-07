@@ -1,0 +1,20 @@
+{
+  "name": "daid/patrika-portal-php-backend",
+  "description": "Core PHP 8.2+ REST API backend for the Bilingual Document Creation and Formal Correspondence Portal with SQL Server PDO, mPDF, and PHPWord.",
+  "type": "project",
+  "require": {
+    "php": ">=8.2",
+    "ext-pdo": "*",
+    "ext-pdo_sqlsrv": "*",
+    "ext-json": "*",
+    "ext-mbstring": "*",
+    "ext-fileinfo": "*",
+    "mpdf/mpdf": "^8.2",
+    "phpoffice/phpword": "^1.3"
+  },
+  "autoload": {
+    "psr-4": {
+      "Portal\\": "src/"
+    }
+  }
+}
