@@ -1,5 +1,6 @@
 import { createAsyncThunk, createSlice } from '@reduxjs/toolkit';
 import { documentsApi } from '../api/client';
+import { computeAlignedElementMoves } from '../shared/alignmentHelpers';
 
 export const loadDocumentForEdit = createAsyncThunk('editor/loadDocument', async (id) => {
   return await documentsApi.get(id);
@@ -466,48 +467,52 @@ const editorSlice = createSlice({
     },
     alignElement: (state, action) => {
       if (!state.doc) return;
-      const { id, alignment, pageWidth, pageHeight } = action.payload;
+      const { id, alignment, pageWidth, pageHeight } = action.payload || {};
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
-      if (!page) return;
-      const el = page.elements.find((e) => e.id === id);
-      if (!el || el.locked) return;
+      if (!page || !id) return;
+      const moves = computeAlignedElementMoves(
+        page.elements,
+        [id],
+        alignment,
+        pageWidth,
+        pageHeight
+      );
+      if (moves.length === 0) return;
       pushUndoSnapshot(state);
-      if (alignment === 'left') el.x = 0;
-      else if (alignment === 'center-h') el.x = Math.round((pageWidth - el.w) / 2);
-      else if (alignment === 'right') el.x = Math.round(pageWidth - el.w);
-      else if (alignment === 'top') el.y = 0;
-      else if (alignment === 'center-v') el.y = Math.round((pageHeight - el.h) / 2);
-      else if (alignment === 'bottom') el.y = Math.round(pageHeight - el.h);
+      const moveMap = new Map(moves.map((m) => [m.id, m]));
+      page.elements.forEach((el) => {
+        const m = moveMap.get(el.id);
+        if (m) {
+          el.x = m.x;
+          el.y = m.y;
+        }
+      });
     },
     alignElements: (state, action) => {
       if (!state.doc) return;
       const { ids, alignment, pageWidth, pageHeight } = action.payload || {};
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page) return;
-      const targetIds = new Set(getEffectiveSelectionIds(state, ids));
-      const targets = page.elements.filter((e) => targetIds.has(e.id) && !e.locked);
-      if (targets.length === 0) return;
+      const effectiveIds = getEffectiveSelectionIds(state, ids);
+      if (effectiveIds.length === 0) return;
+
+      const moves = computeAlignedElementMoves(
+        page.elements,
+        effectiveIds,
+        alignment,
+        pageWidth,
+        pageHeight
+      );
+      if (moves.length === 0) return;
 
       pushUndoSnapshot(state);
-      const minX = Math.min(...targets.map((e) => e.x));
-      const minY = Math.min(...targets.map((e) => e.y));
-      const maxX = Math.max(...targets.map((e) => e.x + e.w));
-      const maxY = Math.max(...targets.map((e) => e.y + e.h));
-      const boxW = maxX - minX;
-      const boxH = maxY - minY;
-
-      let dx = 0;
-      let dy = 0;
-      if (alignment === 'left') dx = -minX;
-      else if (alignment === 'center-h') dx = Math.round((pageWidth - boxW) / 2) - minX;
-      else if (alignment === 'right') dx = Math.round(pageWidth - boxW) - minX;
-      else if (alignment === 'top') dy = -minY;
-      else if (alignment === 'center-v') dy = Math.round((pageHeight - boxH) / 2) - minY;
-      else if (alignment === 'bottom') dy = Math.round(pageHeight - boxH) - minY;
-
-      targets.forEach((el) => {
-        el.x = Math.round(el.x + dx);
-        el.y = Math.round(el.y + dy);
+      const moveMap = new Map(moves.map((m) => [m.id, m]));
+      page.elements.forEach((el) => {
+        const m = moveMap.get(el.id);
+        if (m) {
+          el.x = m.x;
+          el.y = m.y;
+        }
       });
     },
     reorderElement: (state, action) => {

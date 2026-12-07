@@ -140,14 +140,86 @@ export default function EditorPage() {
   const [shapeSearch, setShapeSearch] = useState('');
   const [assetSearch, setAssetSearch] = useState('');
   const [editingTextId, setEditingTextId] = useState(null);
+  const [textSelectionInfo, setTextSelectionInfo] = useState(null);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('patrika_editor_left_width'));
+      if (Number.isFinite(saved) && saved >= 176 && saved <= 400) return saved;
+    } catch {
+      // ignore
+    }
+    return 220;
+  });
+  const [rightSidebarWidth, setRightSidebarWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('patrika_editor_right_width'));
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 460) return saved;
+    } catch {
+      // ignore
+    }
+    return 268;
+  });
+  const [resizingSide, setResizingSide] = useState(null);
   const canvasSheetRef = useRef(null);
-  const activeRichRef = useRef({ id: null, execCommand: null, finishEdit: null });
+  const activeRichRef = useRef({
+    id: null,
+    execCommand: null,
+    applyInlineStyle: null,
+    clearInlineFormatting: null,
+    collapseSelection: null,
+    finishEdit: null,
+  });
   const pendingRichCmdRef = useRef(null);
+
+  const startSidebarResize = (side, e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = side === 'left' ? leftSidebarWidth : rightSidebarWidth;
+    setResizingSide(side);
+
+    const onMove = (mv) => {
+      const delta = mv.clientX - startX;
+      if (side === 'left') {
+        setLeftSidebarWidth(Math.max(176, Math.min(400, Math.round(startW + delta))));
+      } else {
+        setRightSidebarWidth(Math.max(220, Math.min(460, Math.round(startW - delta))));
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setResizingSide(null);
+      if (side === 'left') {
+        setLeftSidebarWidth((latest) => {
+          try {
+            localStorage.setItem('patrika_editor_left_width', String(latest));
+          } catch {
+            // ignore
+          }
+          return latest;
+        });
+      } else {
+        setRightSidebarWidth((latest) => {
+          try {
+            localStorage.setItem('patrika_editor_right_width', String(latest));
+          } catch {
+            // ignore
+          }
+          return latest;
+        });
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   useEffect(() => {
     if (editingTextId && (selectedElementIds.length !== 1 || selectedElementId !== editingTextId)) {
       activeRichRef.current?.finishEdit?.();
       setEditingTextId(null);
+      setTextSelectionInfo(null);
     }
   }, [selectedElementId, selectedElementIds.length, editingTextId]);
 
@@ -1100,9 +1172,12 @@ export default function EditorPage() {
       {/* Main 3-Column Editor Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Insert, Shapes Library & Layers Rail */}
-        <aside className="w-64 bg-white border-r border-slate-200 flex flex-col overflow-y-auto shrink-0">
+        <aside
+          className="editor-sidebar bg-white border-r border-slate-200 flex flex-col overflow-y-auto shrink-0"
+          style={{ width: `${leftSidebarWidth}px` }}
+        >
           {/* Pages */}
-          <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700">Document Pages ({pages.length})</span>
               <div className="flex gap-1">
@@ -1171,7 +1246,7 @@ export default function EditorPage() {
           </div>
 
           {/* Content Blocks */}
-          <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
             <div className="text-xs font-bold text-slate-700">Insert Blocks</div>
             <div className="grid grid-cols-2 gap-1.5">
               <button
@@ -1210,7 +1285,7 @@ export default function EditorPage() {
           </div>
 
           {/* Complete Shapes & Newsletter Graphics Palette */}
-          <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700">
                 Shapes &amp; Graphics ({ALL_SHAPE_ITEMS.length})
@@ -1260,7 +1335,7 @@ export default function EditorPage() {
           </div>
 
           {/* Assets & Signatures Quick Insert */}
-          <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700">
                 Logos, Seals &amp; Assets ({imageAssets.length + BUILTIN_EMBLEMS.length})
@@ -1368,7 +1443,7 @@ export default function EditorPage() {
           </div>
 
           {/* Interactive Layers Panel (with Group Folders) */}
-          <div className="p-3 space-y-1.5 shrink-0">
+          <div className="p-2.5 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700">
                 Layers ({activePage?.elements?.length || 0})
@@ -1643,6 +1718,22 @@ export default function EditorPage() {
           </div>
         </aside>
 
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="Drag to resize left sidebar · Double-click to reset"
+          onPointerDown={(e) => startSidebarResize('left', e)}
+          onDoubleClick={() => {
+            setLeftSidebarWidth(220);
+            try {
+              localStorage.setItem('patrika_editor_left_width', '220');
+            } catch {
+              // ignore
+            }
+          }}
+          className={`sidebar-resizer border-r border-slate-200/70 ${resizingSide === 'left' ? 'dragging' : ''}`}
+        />
+
         {/* Center Interactive Document Canvas */}
         <div
           className="flex-1 overflow-auto p-6 md:p-10 flex justify-center items-start"
@@ -1711,6 +1802,13 @@ export default function EditorPage() {
                   }
                   onCaptureSnapshot={() => dispatch(captureUndoSnapshot())}
                   onSnapGuidesChange={setSnapGuides}
+                  onSelectionStateChange={(elId, info) => {
+                    if (info) {
+                      setTextSelectionInfo({ elementId: elId, ...info });
+                    } else {
+                      setTextSelectionInfo((curr) => (curr?.elementId === elId ? null : curr));
+                    }
+                  }}
                   onEditingTextChange={(elId, active, api) => {
                     if (active) {
                       setEditingTextId(elId);
@@ -1726,8 +1824,16 @@ export default function EditorPage() {
                       }
                     } else {
                       setEditingTextId((curr) => (curr === elId ? null : curr));
+                      setTextSelectionInfo((curr) => (curr?.elementId === elId ? null : curr));
                       if (activeRichRef.current?.id === elId) {
-                        activeRichRef.current = { id: null, execCommand: null, finishEdit: null };
+                        activeRichRef.current = {
+                          id: null,
+                          execCommand: null,
+                          applyInlineStyle: null,
+                          clearInlineFormatting: null,
+                          collapseSelection: null,
+                          finishEdit: null,
+                        };
                       }
                     }
                   }}
@@ -2056,8 +2162,29 @@ export default function EditorPage() {
           </div>
         </div>
 
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          title="Drag to resize right sidebar · Double-click to reset"
+          onPointerDown={(e) => startSidebarResize('right', e)}
+          onDoubleClick={() => {
+            setRightSidebarWidth(268);
+            try {
+              localStorage.setItem('patrika_editor_right_width', '268');
+            } catch {
+              // ignore
+            }
+          }}
+          className={`sidebar-resizer border-l border-slate-200/70 ${resizingSide === 'right' ? 'dragging' : ''}`}
+        />
+
         {/* Right Contextual Properties Panel */}
-        <aside className="w-80 bg-white border-l border-slate-200 overflow-y-auto shrink-0">
+        <aside
+          data-properties-panel="true"
+          tabIndex={-1}
+          className="editor-sidebar bg-white border-l border-slate-200 overflow-y-auto shrink-0 focus:outline-none"
+          style={{ width: `${rightSidebarWidth}px` }}
+        >
           <PropertiesPanel
             doc={doc}
             activePage={activePage}
@@ -2065,11 +2192,17 @@ export default function EditorPage() {
             selectedElements={selectedElements}
             assets={assets}
             isEditingActiveText={Boolean(selectedElement && editingTextId === selectedElement.id)}
+            selectionInfo={
+              selectedElement && textSelectionInfo?.elementId === selectedElement.id
+                ? textSelectionInfo
+                : null
+            }
             onToggleEditText={() => {
               if (!selectedElement) return;
               if (editingTextId === selectedElement.id) {
                 activeRichRef.current?.finishEdit?.();
                 setEditingTextId(null);
+                setTextSelectionInfo(null);
               } else {
                 setEditingTextId(selectedElement.id);
               }
@@ -2082,6 +2215,29 @@ export default function EditorPage() {
               pendingRichCmdRef.current = { id: selectedElement.id, cmd, val };
               setEditingTextId(selectedElement.id);
               return true;
+            }}
+            onApplyInlineStyle={(stylePatch) => {
+              if (!selectedElement) return false;
+              if (
+                activeRichRef.current?.id === selectedElement.id &&
+                activeRichRef.current.applyInlineStyle
+              ) {
+                return activeRichRef.current.applyInlineStyle(stylePatch);
+              }
+              return false;
+            }}
+            onClearInlineFormatting={() => {
+              if (!selectedElement) return false;
+              if (
+                activeRichRef.current?.id === selectedElement.id &&
+                activeRichRef.current.clearInlineFormatting
+              ) {
+                return activeRichRef.current.clearInlineFormatting();
+              }
+              return false;
+            }}
+            onClearTextSelection={() => {
+              activeRichRef.current?.collapseSelection?.();
             }}
             hasActiveTextSelection={() =>
               Boolean(

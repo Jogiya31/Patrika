@@ -7,6 +7,165 @@ import {
   sanitizeRichHtml,
 } from '../renderer/DocumentPageRenderer';
 
+function rgbToHex(colorStr) {
+  if (!colorStr) return null;
+  const trimmed = String(colorStr).trim();
+  if (!trimmed || trimmed === 'transparent' || trimmed === 'inherit' || trimmed === 'initial') return null;
+  if (trimmed.startsWith('#')) {
+    if (trimmed.length === 4) {
+      return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`.toUpperCase();
+    }
+    return trimmed.slice(0, 7).toUpperCase();
+  }
+  const m = trimmed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+  if (!m) return null;
+  if (m[4] !== undefined && parseFloat(m[4]) === 0) return null;
+  const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0').toUpperCase();
+  return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`;
+}
+
+function findExplicitStyleInAncestors(node, rootEl, prop) {
+  let curr = node?.nodeType === 3 ? node.parentElement : node;
+  while (curr && curr !== rootEl) {
+    if (curr.style && curr.style[prop]) {
+      return curr.style[prop];
+    }
+    if (prop === 'fontFamily' && curr.tagName === 'FONT' && curr.getAttribute('face')) {
+      return curr.getAttribute('face');
+    }
+    if (prop === 'color' && curr.tagName === 'FONT' && curr.getAttribute('color')) {
+      return curr.getAttribute('color');
+    }
+    curr = curr.parentElement;
+  }
+  return null;
+}
+
+function hasAncestorTag(node, rootEl, tagNames) {
+  let curr = node?.nodeType === 3 ? node.parentElement : node;
+  const set = new Set(tagNames);
+  while (curr && curr !== rootEl) {
+    if (set.has(curr.tagName)) return true;
+    curr = curr.parentElement;
+  }
+  return false;
+}
+
+function readSelectionStyle(rootEl, range, baseStyle = {}) {
+  const validRange = Boolean(
+    rootEl && range && rootEl.contains(range.commonAncestorContainer)
+  );
+  const hasSelection = Boolean(validRange && !range.collapsed && range.toString().length > 0);
+  const selectedText = hasSelection ? range.toString() : '';
+
+  if (!validRange) {
+    return {
+      hasSelection: false,
+      selectedText: '',
+      fontFamily: baseStyle.fontFamily || "'DM Sans', sans-serif",
+      fontSize: baseStyle.fontSize || 13,
+      fontWeight: baseStyle.fontWeight === 'bold' ? '700' : String(baseStyle.fontWeight || '400'),
+      fontStyle: baseStyle.fontStyle === 'italic' ? 'italic' : 'normal',
+      isUnderline: baseStyle.textDecoration === 'underline',
+      isLineThrough: baseStyle.textDecoration === 'line-through',
+      isSubscript: false,
+      isSuperscript: false,
+      textTransform: baseStyle.textTransform || 'none',
+      letterSpacing: baseStyle.letterSpacing ?? 0,
+      color: (baseStyle.color || '#1E293B').toUpperCase(),
+      backgroundColor: '',
+    };
+  }
+
+  let anchorNode = range.startContainer;
+  if (anchorNode.nodeType !== 3 && anchorNode.childNodes.length > 0) {
+    const idx = Math.min(range.startOffset, anchorNode.childNodes.length - 1);
+    anchorNode = anchorNode.childNodes[idx] || anchorNode;
+  }
+  const targetEl = anchorNode.nodeType === 3 ? anchorNode.parentElement : anchorNode;
+  const computed = targetEl ? window.getComputedStyle(targetEl) : null;
+
+  const explicitFamily = findExplicitStyleInAncestors(anchorNode, rootEl, 'fontFamily');
+  const explicitBg = findExplicitStyleInAncestors(anchorNode, rootEl, 'backgroundColor');
+  const rawWeight = computed?.fontWeight || baseStyle.fontWeight || '400';
+  const normWeight =
+    rawWeight === 'bold' ? '700' : rawWeight === 'normal' ? '400' : String(rawWeight);
+
+  const decoLine = computed?.textDecorationLine || computed?.textDecoration || '';
+  const isUnderline =
+    decoLine.includes('underline') || hasAncestorTag(anchorNode, rootEl, ['U']);
+  const isLineThrough =
+    decoLine.includes('line-through') || hasAncestorTag(anchorNode, rootEl, ['S', 'STRIKE', 'DEL']);
+
+  return {
+    hasSelection,
+    selectedText,
+    fontFamily:
+      (explicitFamily ? explicitFamily.replace(/"/g, "'") : null) ||
+      baseStyle.fontFamily ||
+      "'DM Sans', sans-serif",
+    fontSize: computed ? Math.round(parseFloat(computed.fontSize) || (baseStyle.fontSize || 13)) : baseStyle.fontSize || 13,
+    fontWeight: normWeight,
+    fontStyle: computed?.fontStyle === 'italic' ? 'italic' : 'normal',
+    isUnderline,
+    isLineThrough,
+    isSubscript: hasAncestorTag(anchorNode, rootEl, ['SUB']),
+    isSuperscript: hasAncestorTag(anchorNode, rootEl, ['SUP']),
+    textTransform: computed?.textTransform || baseStyle.textTransform || 'none',
+    letterSpacing:
+      computed && computed.letterSpacing && computed.letterSpacing !== 'normal'
+        ? Math.round((parseFloat(computed.letterSpacing) || 0) * 10) / 10
+        : baseStyle.letterSpacing ?? 0,
+    color: (computed && rgbToHex(computed.color)) || (baseStyle.color || '#1E293B').toUpperCase(),
+    backgroundColor: (explicitBg && rgbToHex(explicitBg)) || '',
+  };
+}
+
+function collectSelectedTextNodes(rootEl, range) {
+  if (!rootEl || !range || range.collapsed) return [];
+
+  let startNode = range.startContainer;
+  let startOffset = range.startOffset;
+  let endNode = range.endContainer;
+  let endOffset = range.endOffset;
+
+  if (startNode === endNode && startNode.nodeType === 3) {
+    let target = startNode;
+    if (endOffset < target.length) {
+      target.splitText(endOffset);
+    }
+    if (startOffset > 0) {
+      target = target.splitText(startOffset);
+    }
+    return target.nodeValue.length > 0 ? [target] : [];
+  }
+
+  if (endNode.nodeType === 3 && endOffset > 0 && endOffset < endNode.length) {
+    endNode.splitText(endOffset);
+  }
+  if (startNode.nodeType === 3 && startOffset > 0 && startOffset < startNode.length) {
+    startNode = startNode.splitText(startOffset);
+    startOffset = 0;
+  }
+
+  const nextRange = document.createRange();
+  nextRange.setStart(startNode, startNode.nodeType === 3 ? startOffset : startOffset);
+  nextRange.setEnd(endNode, endNode.nodeType === 3 ? endNode.length : endOffset);
+
+  const nodes = [];
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  let current;
+  while ((current = walker.nextNode())) {
+    if (!current.nodeValue || current.nodeValue.length === 0) continue;
+    if (nextRange.intersectsNode(current)) {
+      if (current === nextRange.startContainer && nextRange.startOffset >= current.length) continue;
+      if (current === nextRange.endContainer && nextRange.endOffset <= 0) continue;
+      nodes.push(current);
+    }
+  }
+  return nodes;
+}
+
 export default function EditableCanvasElement({
   element,
   isSelected,
@@ -25,6 +184,7 @@ export default function EditableCanvasElement({
   onCaptureSnapshot,
   onSnapGuidesChange,
   onEditingTextChange,
+  onSelectionStateChange,
 }) {
   const [localEditingText, setLocalEditingText] = useState(false);
   const [rotatingAngle, setRotatingAngle] = useState(null);
@@ -41,12 +201,23 @@ export default function EditableCanvasElement({
   const isEditingText = isTextLike && (isEditingTextProp || localEditingText);
   const isLine = element.type === 'divider' || element.shapeKind === 'line';
 
+  const emitSelectionState = () => {
+    if (!textRef.current) return;
+    const info = readSelectionStyle(
+      textRef.current,
+      savedRangeRef.current,
+      elementRef.current?.style || {}
+    );
+    onSelectionStateChange?.(elementRef.current.id, info);
+  };
+
   const saveCurrentSelection = () => {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || !textRef.current) return;
     const range = sel.getRangeAt(0);
     if (textRef.current.contains(range.commonAncestorContainer)) {
       savedRangeRef.current = range.cloneRange();
+      emitSelectionState();
     }
   };
 
@@ -64,8 +235,208 @@ export default function EditableCanvasElement({
     onEditingTextChange?.(elementRef.current.id, false, null);
   };
 
+  const restoreRange = (focusEditor = false) => {
+    if (!textRef.current) return null;
+    if (focusEditor) textRef.current.focus();
+    const sel = window.getSelection();
+    if (focusEditor && savedRangeRef.current && sel) {
+      if (!sel.rangeCount || !textRef.current.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        sel.removeAllRanges();
+        sel.addRange(savedRangeRef.current);
+      }
+    }
+    if (sel && sel.rangeCount > 0 && textRef.current.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      return sel.getRangeAt(0);
+    }
+    return savedRangeRef.current;
+  };
+
+  const applyInlineStyle = (stylePatch) => {
+    if (!textRef.current || !stylePatch) return false;
+    let activeRange = restoreRange(false);
+    if (!activeRange || activeRange.collapsed) return false;
+
+    if (stylePatch.toggleDecoration === 'underline' || stylePatch.toggleDecoration === 'line-through') {
+      const legacyTags =
+        stylePatch.toggleDecoration === 'underline' ? ['U'] : ['S', 'STRIKE', 'DEL'];
+      const previewNodes = collectSelectedTextNodes(textRef.current, activeRange);
+      if (previewNodes.some((n) => hasAncestorTag(n, textRef.current, legacyTags))) {
+        restoreRange(true);
+        document.execCommand(
+          stylePatch.toggleDecoration === 'underline' ? 'underline' : 'strikeThrough',
+          false,
+          null
+        );
+        saveCurrentSelection();
+        commitRichText(true);
+        return true;
+      }
+    }
+
+    const textNodes = collectSelectedTextNodes(textRef.current, activeRange);
+    if (textNodes.length === 0) return false;
+
+    const styledNodes = [];
+    for (const tn of textNodes) {
+      let span;
+      const parent = tn.parentElement;
+      if (parent && parent !== textRef.current && parent.tagName === 'SPAN' && parent.childNodes.length === 1) {
+        span = parent;
+      } else {
+        span = document.createElement('span');
+        tn.parentNode.insertBefore(span, tn);
+        span.appendChild(tn);
+      }
+
+      if (stylePatch.fontFamily !== undefined) {
+        span.style.fontFamily = stylePatch.fontFamily || '';
+      }
+      if (stylePatch.fontSize !== undefined) {
+        span.style.fontSize =
+          typeof stylePatch.fontSize === 'number'
+            ? `${stylePatch.fontSize}px`
+            : stylePatch.fontSize || '';
+      }
+      if (stylePatch.fontWeight !== undefined) {
+        span.style.fontWeight = String(stylePatch.fontWeight);
+      }
+      if (stylePatch.fontStyle !== undefined) {
+        span.style.fontStyle = stylePatch.fontStyle;
+      }
+      if (stylePatch.color !== undefined) {
+        span.style.color = stylePatch.color;
+      }
+      if (stylePatch.backgroundColor !== undefined) {
+        if (!stylePatch.backgroundColor || stylePatch.backgroundColor === 'transparent') {
+          span.style.backgroundColor = '';
+        } else {
+          span.style.backgroundColor = stylePatch.backgroundColor;
+        }
+      }
+      if (stylePatch.letterSpacing !== undefined) {
+        span.style.letterSpacing =
+          typeof stylePatch.letterSpacing === 'number'
+            ? `${stylePatch.letterSpacing}px`
+            : stylePatch.letterSpacing || '';
+      }
+      if (stylePatch.textTransform !== undefined) {
+        span.style.textTransform = stylePatch.textTransform;
+      }
+      if (stylePatch.textDecoration !== undefined) {
+        span.style.textDecoration = stylePatch.textDecoration;
+      }
+      if (stylePatch.toggleDecoration) {
+        const compDeco = window.getComputedStyle(span).textDecorationLine || '';
+        const hasU = compDeco.includes('underline') || hasAncestorTag(span, textRef.current, ['U']);
+        const hasS =
+          compDeco.includes('line-through') ||
+          hasAncestorTag(span, textRef.current, ['S', 'STRIKE', 'DEL']);
+        let nextU = hasU;
+        let nextS = hasS;
+        if (stylePatch.toggleDecoration === 'underline') nextU = !hasU;
+        if (stylePatch.toggleDecoration === 'line-through') nextS = !hasS;
+        const parts = [];
+        if (nextU) parts.push('underline');
+        if (nextS) parts.push('line-through');
+        span.style.textDecoration = parts.length > 0 ? parts.join(' ') : 'none';
+      }
+
+      styledNodes.push(tn);
+    }
+
+    if (styledNodes.length > 0) {
+      const nextRange = document.createRange();
+      nextRange.setStart(styledNodes[0], 0);
+      const last = styledNodes[styledNodes.length - 1];
+      nextRange.setEnd(last, last.length);
+      savedRangeRef.current = nextRange.cloneRange();
+
+      if (document.activeElement === textRef.current) {
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(nextRange);
+      }
+    }
+
+    commitRichText(true);
+    emitSelectionState();
+    return true;
+  };
+
+  const clearInlineFormatting = () => {
+    if (!textRef.current) return false;
+    const activeRange = restoreRange(true);
+    if (!activeRange) return false;
+
+    if (!activeRange.collapsed) {
+      const textNodes = collectSelectedTextNodes(textRef.current, activeRange);
+      for (const tn of textNodes) {
+        let curr = tn.parentElement;
+        while (curr && curr !== textRef.current) {
+          const parent = curr.parentElement;
+          if (curr.tagName === 'SPAN' && curr.childNodes.length === 1) {
+            curr.removeAttribute('style');
+            if (!curr.attributes.length && parent) {
+              parent.replaceChild(tn, curr);
+            }
+          } else if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'SUB', 'SUP', 'FONT'].includes(curr.tagName)) {
+            // unwrap if it only wraps this text node
+            if (curr.childNodes.length === 1 && parent) {
+              parent.replaceChild(tn, curr);
+            }
+          }
+          curr = parent;
+        }
+      }
+      try {
+        document.execCommand('removeFormat', false, null);
+      } catch {
+        // ignore
+      }
+      if (textNodes.length > 0) {
+        const nextRange = document.createRange();
+        nextRange.setStart(textNodes[0], 0);
+        const last = textNodes[textNodes.length - 1];
+        nextRange.setEnd(last, last.length);
+        savedRangeRef.current = nextRange.cloneRange();
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(nextRange);
+      }
+    } else {
+      document.execCommand('removeFormat', false, null);
+    }
+
+    commitRichText(true);
+    emitSelectionState();
+    return true;
+  };
+
+  const collapseSelection = () => {
+    if (!textRef.current) return;
+    const sel = window.getSelection();
+    if (savedRangeRef.current) {
+      const collapsed = savedRangeRef.current.cloneRange();
+      collapsed.collapse(false);
+      savedRangeRef.current = collapsed;
+      if (document.activeElement === textRef.current) {
+        sel?.removeAllRanges();
+        sel?.addRange(collapsed);
+      }
+    }
+    emitSelectionState();
+  };
+
   const execRichCommand = (cmd, val = null) => {
     if (!textRef.current) return false;
+
+    if (cmd === 'applyStyle' && val && typeof val === 'object') {
+      return applyInlineStyle(val);
+    }
+    if (cmd === 'clearInline') {
+      return clearInlineFormatting();
+    }
+
     textRef.current.focus();
     const sel = window.getSelection();
     if (
@@ -120,6 +491,16 @@ export default function EditableCanvasElement({
   }, [isSelected]);
 
   useEffect(() => {
+    if (!isEditingText) return;
+    const handleSelectionChange = () => {
+      if (!textRef.current || document.activeElement !== textRef.current) return;
+      saveCurrentSelection();
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => document.removeEventListener('selectionchange', handleSelectionChange);
+  }, [isEditingText]);
+
+  useEffect(() => {
     if (isEditingText && !wasEditingRef.current && textRef.current) {
       wasEditingRef.current = true;
       const initialHtml = resolveElementRichHtml(elementRef.current);
@@ -137,14 +518,19 @@ export default function EditableCanvasElement({
       } catch {
         // ignore range error
       }
+      emitSelectionState();
       onEditingTextChange?.(elementRef.current.id, true, {
         execCommand: execRichCommand,
+        applyInlineStyle,
+        clearInlineFormatting,
+        collapseSelection,
         finishEdit: finishTextEditing,
         hasSelection: () => Boolean(savedRangeRef.current && !savedRangeRef.current.collapsed),
       });
     } else if (!isEditingText && wasEditingRef.current) {
       wasEditingRef.current = false;
       savedRangeRef.current = null;
+      onSelectionStateChange?.(elementRef.current.id, null);
       onEditingTextChange?.(elementRef.current.id, false, null);
     }
   }, [isEditingText]);

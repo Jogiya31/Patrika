@@ -23,30 +23,74 @@ const NAV_ITEMS = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
+const DEFAULT_PORTAL_SIDEBAR_WIDTH = 220;
+
 export default function PortalLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('patrika_portal_sidebar_width'));
+      if (Number.isFinite(saved) && saved >= 176 && saved <= 340) return saved;
+    } catch {
+      // ignore storage access errors
+    }
+    return DEFAULT_PORTAL_SIDEBAR_WIDTH;
+  });
+  const [isResizing, setIsResizing] = useState(false);
   const navigate = useNavigate();
+
+  const startSidebarResize = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    setIsResizing(true);
+
+    const onMove = (mv) => {
+      const next = Math.max(176, Math.min(340, Math.round(startWidth + (mv.clientX - startX))));
+      setSidebarWidth(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setIsResizing(false);
+      setSidebarWidth((latest) => {
+        try {
+          localStorage.setItem('patrika_portal_sidebar_width', String(latest));
+        } catch {
+          // ignore
+        }
+        return latest;
+      });
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   return (
     <div className="min-h-screen flex bg-[#F8FAFC] text-slate-900 no-print">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
-        <div className="px-5 py-4 border-b border-slate-200">
+      <aside
+        className="hidden lg:flex lg:flex-col lg:shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen overflow-hidden"
+        style={{ width: `${sidebarWidth}px` }}
+      >
+        <div className="px-4 py-3.5 border-b border-slate-200">
           <button
             type="button"
             onClick={() => navigate('/')}
-            className="text-left bg-transparent border-0 p-0 focus:outline-none"
+            className="text-left bg-transparent border-0 p-0 focus:outline-none w-full"
           >
-            <div className="font-display text-lg font-bold tracking-tight text-[#5B3B8C]">
+            <div className="font-display text-base font-bold tracking-tight text-[#5B3B8C] truncate">
               Patrika Studio
             </div>
-            <div className="text-xs text-slate-500 mt-0.5">
+            <div className="text-[11px] text-slate-500 mt-0.5 truncate">
               Bilingual Correspondence Portal
             </div>
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Portal Navigation">
+        <nav className="flex-1 px-2.5 py-3 space-y-0.5 overflow-y-auto" aria-label="Portal Navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             return (
@@ -56,25 +100,41 @@ export default function PortalLayout() {
                 end={item.end}
                 className={({ isActive }) => `portal-nav-link ${isActive ? 'active' : ''}`}
               >
-                <Icon size={17} strokeWidth={1.85} />
-                <span>{item.label}</span>
+                <Icon size={15} strokeWidth={1.85} className="shrink-0" />
+                <span className="truncate">{item.label}</span>
               </NavLink>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200">
+        <div className="p-3 border-t border-slate-200">
           <button
             type="button"
             onClick={() => navigate('/create')}
-            className="w-full btn btn-sm d-flex align-items-center justify-content-center gap-2 text-white fw-semibold py-2"
-            style={{ backgroundColor: '#5B3B8C', borderRadius: '0.5rem' }}
+            className="w-full btn btn-sm d-flex align-items-center justify-content-center gap-1.5 text-white fw-semibold py-1.5 text-xs"
+            style={{ backgroundColor: '#5B3B8C', borderRadius: '0.45rem' }}
           >
-            <Plus size={16} />
-            <span>New Document</span>
+            <Plus size={14} />
+            <span className="truncate">New Document</span>
           </button>
         </div>
       </aside>
+
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        title="Drag to resize sidebar · Double-click to reset"
+        onPointerDown={startSidebarResize}
+        onDoubleClick={() => {
+          setSidebarWidth(DEFAULT_PORTAL_SIDEBAR_WIDTH);
+          try {
+            localStorage.setItem('patrika_portal_sidebar_width', String(DEFAULT_PORTAL_SIDEBAR_WIDTH));
+          } catch {
+            // ignore
+          }
+        }}
+        className={`hidden lg:block sidebar-resizer ${isResizing ? 'dragging' : ''}`}
+      />
 
       {/* Mobile Drawer */}
       {mobileOpen && (

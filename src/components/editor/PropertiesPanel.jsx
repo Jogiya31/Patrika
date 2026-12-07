@@ -5,6 +5,10 @@ import {
   Italic,
   Underline,
   Strikethrough,
+  Subscript,
+  Superscript,
+  Minus,
+  Plus,
   RemoveFormatting,
   Highlighter,
   Pencil,
@@ -22,6 +26,8 @@ import {
   AlignStartHorizontal,
   AlignCenterHorizontal,
   AlignEndHorizontal,
+  AlignHorizontalDistributeCenter,
+  AlignVerticalDistributeCenter,
   FlipHorizontal2,
   FlipVertical2,
   Lock,
@@ -52,9 +58,10 @@ import {
 } from 'lucide-react';
 import { resolveAssetUrl } from '../../api/client';
 import { deleteAsset, uploadAsset } from '../../store/assetsSlice';
+import { getPageDimensions } from '../renderer/DocumentPageRenderer';
+import { resolveAlignmentContext } from '../../shared/alignmentHelpers';
 import {
   BUILTIN_FONT_GROUPS,
-  FONT_STYLE_OPTIONS,
   TEXT_STYLE_PRESETS,
   deriveFontFamilyName,
   formatCssFontFamily,
@@ -71,6 +78,17 @@ import {
 } from '../../shared/styleHelpers';
 
 const SPECIAL_CHARS = ['।', '॥', '»', '•', '–', '—', '₹', '©', '™', '°'];
+const FONT_WEIGHT_OPTIONS = [
+  { value: '100', label: '100 · Thin' },
+  { value: '200', label: '200 · ExtraLight' },
+  { value: '300', label: '300 · Light' },
+  { value: '400', label: '400 · Regular' },
+  { value: '500', label: '500 · Medium' },
+  { value: '600', label: '600 · SemiBold' },
+  { value: '700', label: '700 · Bold' },
+  { value: '800', label: '800 · ExtraBold' },
+  { value: '900', label: '900 · Black' },
+];
 const RADIUS_PRESETS = [
   { label: '0', value: '0px' },
   { label: '4', value: '4px' },
@@ -87,8 +105,12 @@ export default function PropertiesPanel({
   selectedElements = [],
   assets,
   isEditingActiveText = false,
+  selectionInfo = null,
   onToggleEditText,
   onExecRichCommand,
+  onApplyInlineStyle,
+  onClearInlineFormatting,
+  onClearTextSelection,
   hasActiveTextSelection,
   onUpdateElement,
   onDeleteElement,
@@ -136,8 +158,15 @@ export default function PropertiesPanel({
     setFontUploadError('');
   }, [selectedElement?.id, selectedElement?.style?.borderRadius, selectedElements.length]);
 
+  useEffect(() => {
+    setFontSizeDraft(null);
+    setLetterSpacingDraft(null);
+  }, [selectionInfo?.selectedText, selectionInfo?.hasSelection]);
+
   const customFonts = getCustomFontOptions(assets);
   const allBuiltinFontValues = BUILTIN_FONT_GROUPS.flatMap((g) => g.fonts.map((f) => f.value));
+
+  const pageDims = getPageDimensions(doc?.pageConfiguration);
 
   const runRichCmd = (cmd, val = null) => {
     if (onExecRichCommand) {
@@ -148,6 +177,17 @@ export default function PropertiesPanel({
   };
 
   if (selectedElements.length > 1) {
+    const alignmentContext = resolveAlignmentContext(
+      activePage?.elements || [],
+      selectedElements.map((e) => e.id),
+      pageDims.w,
+      pageDims.h
+    );
+    const isContainerMode = alignmentContext.mode === 'container';
+    const movableAlignTargets = alignmentContext.directTargets.filter((t) => !t.locked);
+    const canAlignSelection = movableAlignTargets.length > 0;
+    const canDistributeSelection = movableAlignTargets.length >= 2;
+    const alignSuffix = isContainerMode ? 'inside Container' : 'to Page';
     const minX = Math.min(...selectedElements.map((e) => e.x));
     const minY = Math.min(...selectedElements.map((e) => e.y));
     const maxX = Math.max(...selectedElements.map((e) => e.x + e.w));
@@ -166,7 +206,7 @@ export default function PropertiesPanel({
     const activeGroupName = allInOneGroup ? selectedElements[0]?.groupName || 'Group' : '';
 
     return (
-      <div data-properties-panel="true" className="p-4 space-y-4 text-sm overflow-y-auto h-full">
+      <div className="p-3 space-y-3 text-xs overflow-y-auto h-full">
         <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
           <div className="min-w-0">
             <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5 truncate">
@@ -276,27 +316,60 @@ export default function PropertiesPanel({
 
         {/* Align & Z-Order Selection */}
         <div className="space-y-2 pt-2 border-t border-slate-200">
-          <div className="text-xs font-semibold text-slate-700">Align &amp; Layer Order</div>
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="text-xs font-semibold text-slate-700 truncate">
+              {isContainerMode ? 'Align Children in Container' : 'Align to Page & Layer Order'}
+            </div>
+            {isContainerMode && (
+              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#F3EFFA] text-[#5B3B8C] shrink-0">
+                {alignmentContext.directTargets.length}{' '}
+                {alignmentContext.directTargets.length === 1 ? 'child' : 'children'}
+              </span>
+            )}
+          </div>
           <div className="flex items-center justify-between gap-1">
             {[
-              { id: 'left', title: 'Align Left', Icon: AlignStartVertical },
-              { id: 'center-h', title: 'Align Horizontal Center', Icon: AlignCenterVertical },
-              { id: 'right', title: 'Align Right', Icon: AlignEndVertical },
-              { id: 'top', title: 'Align Top', Icon: AlignStartHorizontal },
-              { id: 'center-v', title: 'Align Vertical Middle', Icon: AlignCenterHorizontal },
-              { id: 'bottom', title: 'Align Bottom', Icon: AlignEndHorizontal },
+              { id: 'left', title: `Align Left ${alignSuffix}`, Icon: AlignStartVertical },
+              { id: 'center-h', title: `Align Horizontal Center ${alignSuffix}`, Icon: AlignCenterVertical },
+              { id: 'right', title: `Align Right ${alignSuffix}`, Icon: AlignEndVertical },
+              { id: 'top', title: `Align Top ${alignSuffix}`, Icon: AlignStartHorizontal },
+              { id: 'center-v', title: `Align Vertical Middle ${alignSuffix}`, Icon: AlignCenterHorizontal },
+              { id: 'bottom', title: `Align Bottom ${alignSuffix}`, Icon: AlignEndHorizontal },
             ].map(({ id, title, Icon }) => (
               <button
                 key={id}
                 type="button"
                 title={title}
-                disabled={allLocked}
+                disabled={!canAlignSelection}
                 onClick={() => onAlignElements?.(id)}
                 className="btn btn-sm btn-outline-secondary p-1.5 flex-1 d-flex justify-content-center"
               >
                 <Icon size={13} />
               </button>
             ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={!canDistributeSelection}
+              title={`Distribute Horizontally ${alignSuffix}`}
+              onClick={() => onAlignElements?.('distribute-h')}
+              className="btn btn-sm btn-outline-secondary py-1 px-1.5 flex-1 d-flex align-items-center justify-content-center gap-1 text-[11px]"
+            >
+              <AlignHorizontalDistributeCenter size={12} />
+              <span>Distribute H</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canDistributeSelection}
+              title={`Distribute Vertically ${alignSuffix}`}
+              onClick={() => onAlignElements?.('distribute-v')}
+              className="btn btn-sm btn-outline-secondary py-1 px-1.5 flex-1 d-flex align-items-center justify-content-center gap-1 text-[11px]"
+            >
+              <AlignVerticalDistributeCenter size={12} />
+              <span>Distribute V</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-1">
@@ -441,11 +514,11 @@ export default function PropertiesPanel({
     };
 
     return (
-      <div data-properties-panel="true" className="p-4 space-y-4 text-sm">
+      <div className="p-3 space-y-3 text-xs">
         <div>
-          <h3 className="text-sm font-bold text-slate-900 m-0">Page &amp; Layout Settings</h3>
-          <p className="text-xs text-slate-500 mt-0.5 mb-0">
-            Select any element on the canvas to edit its Figma-style properties, or configure page settings below.
+          <h3 className="text-xs font-bold text-slate-900 m-0">Page &amp; Layout Settings</h3>
+          <p className="text-[11px] text-slate-500 mt-0.5 mb-0">
+            Select an element to edit its properties, or configure page settings below.
           </p>
         </div>
 
@@ -665,7 +738,7 @@ export default function PropertiesPanel({
   };
 
   return (
-    <div data-properties-panel="true" className="p-4 space-y-4 text-sm overflow-y-auto h-full">
+    <div className="p-3 space-y-3 text-xs overflow-y-auto h-full">
       {el.groupId && (
         <div className="p-2 rounded-lg bg-[#F3EFFA] border border-[#D8C9EE] flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -742,28 +815,83 @@ export default function PropertiesPanel({
       </div>
 
       {/* Figma-Style Alignment & Layer Order */}
+      {(() => {
+        const alignmentContext = resolveAlignmentContext(
+          activePage?.elements || [],
+          [el.id],
+          pageDims.w,
+          pageDims.h
+        );
+        const isContainerMode = alignmentContext.mode === 'container';
+        const movableTargets = alignmentContext.directTargets.filter((t) => !t.locked);
+        const canAlign = isContainerMode ? movableTargets.length > 0 : !el.locked;
+        const canDistribute = isContainerMode && movableTargets.length >= 2;
+        const alignSuffix = isContainerMode ? 'inside Container' : 'to Page';
+
+        return (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-600 truncate">
+                {isContainerMode ? 'Align Children in Container' : 'Align to Page'}
+              </span>
+              {isContainerMode && (
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#F3EFFA] text-[#5B3B8C] shrink-0">
+                  {alignmentContext.directTargets.length}{' '}
+                  {alignmentContext.directTargets.length === 1 ? 'child' : 'children'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-1">
+              {[
+                { id: 'left', title: `Align Left ${alignSuffix}`, Icon: AlignStartVertical },
+                { id: 'center-h', title: `Align Horizontal Center ${alignSuffix}`, Icon: AlignCenterVertical },
+                { id: 'right', title: `Align Right ${alignSuffix}`, Icon: AlignEndVertical },
+                { id: 'top', title: `Align Top ${alignSuffix}`, Icon: AlignStartHorizontal },
+                { id: 'center-v', title: `Align Vertical Middle ${alignSuffix}`, Icon: AlignCenterHorizontal },
+                { id: 'bottom', title: `Align Bottom ${alignSuffix}`, Icon: AlignEndHorizontal },
+              ].map(({ id, title, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  title={title}
+                  disabled={!canAlign}
+                  onClick={() => onAlignElement(el.id, id)}
+                  className="btn btn-sm btn-outline-secondary p-1.5 flex-1 d-flex justify-content-center"
+                >
+                  <Icon size={13} />
+                </button>
+              ))}
+            </div>
+
+            {isContainerMode && alignmentContext.directTargets.length >= 2 && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!canDistribute}
+                  title="Distribute Children Horizontally inside Container"
+                  onClick={() => onAlignElement(el.id, 'distribute-h')}
+                  className="btn btn-sm btn-outline-secondary py-1 px-1.5 flex-1 d-flex align-items-center justify-content-center gap-1 text-[11px]"
+                >
+                  <AlignHorizontalDistributeCenter size={12} />
+                  <span>Distribute H</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canDistribute}
+                  title="Distribute Children Vertically inside Container"
+                  onClick={() => onAlignElement(el.id, 'distribute-v')}
+                  className="btn btn-sm btn-outline-secondary py-1 px-1.5 flex-1 d-flex align-items-center justify-content-center gap-1 text-[11px]"
+                >
+                  <AlignVerticalDistributeCenter size={12} />
+                  <span>Distribute V</span>
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       <div className="space-y-2">
-        <div className="flex items-center justify-between gap-1">
-          {[
-            { id: 'left', title: 'Align Left', Icon: AlignStartVertical },
-            { id: 'center-h', title: 'Align Horizontal Center', Icon: AlignCenterVertical },
-            { id: 'right', title: 'Align Right', Icon: AlignEndVertical },
-            { id: 'top', title: 'Align Top', Icon: AlignStartHorizontal },
-            { id: 'center-v', title: 'Align Vertical Middle', Icon: AlignCenterHorizontal },
-            { id: 'bottom', title: 'Align Bottom', Icon: AlignEndHorizontal },
-          ].map(({ id, title, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              title={title}
-              disabled={Boolean(el.locked)}
-              onClick={() => onAlignElement(el.id, id)}
-              className="btn btn-sm btn-outline-secondary p-1.5 flex-1 d-flex justify-content-center"
-            >
-              <Icon size={13} />
-            </button>
-          ))}
-        </div>
 
         <div className="flex items-center gap-1">
           <button
@@ -1122,767 +1250,912 @@ export default function PropertiesPanel({
       </div>
 
       {/* Text / Header / Footer Controls */}
-      {isTextLike && (
-        <div className="space-y-3 pt-2 border-t border-slate-200">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-slate-700">Text &amp; Formatting</div>
-            <button
-              type="button"
-              onClick={() => onToggleEditText?.()}
-              className={`btn btn-sm py-0.5 px-2 text-xs d-inline-flex align-items-center gap-1 ${
-                isEditingActiveText ? 'btn-success' : 'btn-outline-primary'
-              }`}
-            >
-              {isEditingActiveText ? <Check size={12} /> : <Pencil size={12} />}
-              <span>{isEditingActiveText ? 'Done Editing' : 'Edit Text'}</span>
-            </button>
-          </div>
+      {isTextLike &&
+        (() => {
+          const isSelectionActive = Boolean(
+            isEditingActiveText && (selectionInfo?.hasSelection || hasActiveTextSelection?.())
+          );
+          const activeTypo = isSelectionActive && selectionInfo
+            ? selectionInfo
+            : {
+                fontFamily: s.fontFamily || "'DM Sans', sans-serif",
+                fontSize: s.fontSize || 13,
+                fontWeight: s.fontWeight === 'bold' ? '700' : String(s.fontWeight || '400'),
+                fontStyle: s.fontStyle === 'italic' ? 'italic' : 'normal',
+                isUnderline: s.textDecoration === 'underline',
+                isLineThrough: s.textDecoration === 'line-through',
+                isSubscript: false,
+                isSuperscript: false,
+                textTransform: s.textTransform || 'none',
+                letterSpacing: s.letterSpacing ?? 0,
+                color: (s.color || '#1E293B').toUpperCase(),
+                backgroundColor: '',
+              };
 
-          <div
-            className={`px-2 py-1.5 rounded text-[11px] border ${
-              isEditingActiveText
-                ? 'bg-[#F3EFFA] border-[#D8C9EE] text-[#4A2E75]'
-                : 'bg-slate-50 border-slate-200 text-slate-600'
-            }`}
-          >
-            {isEditingActiveText
-              ? 'Inline edit mode active: select words on canvas to format, add lists, or insert links.'
-              : 'Styling applies to entire text box. Double-click box or click Edit Text for inline edits.'}
-          </div>
+          const applyTypoPatch = (patch) => {
+            if (isSelectionActive && onApplyInlineStyle) {
+              onApplyInlineStyle(patch);
+            } else {
+              updateStyle(patch);
+            }
+          };
 
-          <div>
-            <div className="flex flex-wrap gap-1">
-              <button
-                type="button"
-                title={isEditingActiveText ? 'Bold Selected Text' : 'Bold Entire Box'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isEditingActiveText) {
-                    runRichCmd('bold');
-                  } else {
-                    const isBold = s.fontWeight === '700' || s.fontWeight === 'bold';
-                    updateStyle({ fontWeight: isBold ? '400' : '700' });
-                  }
-                }}
-                className={`btn btn-sm p-1.5 ${
-                  !isEditingActiveText && (s.fontWeight === '700' || s.fontWeight === 'bold')
-                    ? 'btn-dark'
-                    : 'btn-outline-secondary'
-                }`}
-              >
-                <Bold size={13} />
-              </button>
-              <button
-                type="button"
-                title={isEditingActiveText ? 'Italic Selected Text' : 'Italic Entire Box'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isEditingActiveText) {
-                    runRichCmd('italic');
-                  } else {
-                    updateStyle({ fontStyle: s.fontStyle === 'italic' ? 'normal' : 'italic' });
-                  }
-                }}
-                className={`btn btn-sm p-1.5 ${
-                  !isEditingActiveText && s.fontStyle === 'italic'
-                    ? 'btn-dark'
-                    : 'btn-outline-secondary'
-                }`}
-              >
-                <Italic size={13} />
-              </button>
-              <button
-                type="button"
-                title={isEditingActiveText ? 'Underline Selected Text' : 'Underline Entire Box'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isEditingActiveText) {
-                    runRichCmd('underline');
-                  } else {
-                    updateStyle({
-                      textDecoration: s.textDecoration === 'underline' ? 'none' : 'underline',
-                    });
-                  }
-                }}
-                className={`btn btn-sm p-1.5 ${
-                  !isEditingActiveText && s.textDecoration === 'underline'
-                    ? 'btn-dark'
-                    : 'btn-outline-secondary'
-                }`}
-              >
-                <Underline size={13} />
-              </button>
-              <button
-                type="button"
-                title={isEditingActiveText ? 'Strikethrough Selected Text' : 'Strikethrough Entire Box'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isEditingActiveText) {
-                    runRichCmd('strikeThrough');
-                  } else {
-                    updateStyle({
-                      textDecoration: s.textDecoration === 'line-through' ? 'none' : 'line-through',
-                    });
-                  }
-                }}
-                className={`btn btn-sm p-1.5 ${
-                  !isEditingActiveText && s.textDecoration === 'line-through'
-                    ? 'btn-dark'
-                    : 'btn-outline-secondary'
-                }`}
-              >
-                <Strikethrough size={13} />
-              </button>
-              <button
-                type="button"
-                title="Bullet List"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => runRichCmd('insertUnorderedList')}
-                className="btn btn-sm btn-outline-secondary p-1.5"
-              >
-                <List size={13} />
-              </button>
-              <button
-                type="button"
-                title="Numbered List"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => runRichCmd('insertOrderedList')}
-                className="btn btn-sm btn-outline-secondary p-1.5"
-              >
-                <ListOrdered size={13} />
-              </button>
-              <button
-                type="button"
-                title="Insert Hyperlink"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setShowLinkBox((v) => !v)}
-                className={`btn btn-sm p-1.5 ${showLinkBox ? 'btn-dark' : 'btn-outline-secondary'}`}
-              >
-                <LinkIcon size={13} />
-              </button>
-              <button
-                type="button"
-                title="Clear Inline Formatting"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (isEditingActiveText) {
-                    runRichCmd('removeFormat');
-                  } else {
-                    const plain = el.text || '';
-                    const escaped = String(plain)
-                      .replace(/&/g, '&amp;')
-                      .replace(/</g, '&lt;')
-                      .replace(/>/g, '&gt;')
-                      .replace(/\n/g, '<br/>');
-                    onUpdateElement(
-                      el.id,
-                      {
-                        html: escaped,
-                        style: {
-                          fontWeight: '400',
-                          fontStyle: 'normal',
-                          textDecoration: 'none',
-                        },
-                      },
-                      true
-                    );
-                  }
-                }}
-                className="btn btn-sm btn-outline-secondary p-1.5"
-              >
-                <RemoveFormatting size={13} />
-              </button>
-            </div>
+          const isBoldActive = Number(activeTypo.fontWeight) >= 600 || activeTypo.fontWeight === 'bold';
+          const isItalicActive = activeTypo.fontStyle === 'italic';
+          const curWeightNum = String(
+            activeTypo.fontWeight === 'bold'
+              ? '700'
+              : activeTypo.fontWeight === 'normal'
+              ? '400'
+              : activeTypo.fontWeight || '400'
+          );
 
-            {showLinkBox && (
-              <div className="flex gap-1 mt-2">
-                <input
-                  type="url"
-                  className="form-control form-control-sm text-xs"
-                  placeholder="https://..."
-                  value={linkInput}
-                  onChange={(e) => setLinkInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      const normalized = /^https?:\/\//i.test(linkInput.trim())
-                        ? linkInput.trim()
-                        : linkInput.trim()
-                        ? `https://${linkInput.trim()}`
-                        : '';
-                      if (normalized) {
-                        runRichCmd('createLink', normalized);
-                      }
-                      setShowLinkBox(false);
-                      setLinkInput('');
-                    }
-                  }}
-                />
+          return (
+            <div className="space-y-2.5 pt-2 border-t border-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-700">Text &amp; Formatting</div>
                 <button
                   type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    const normalized = /^https?:\/\//i.test(linkInput.trim())
-                      ? linkInput.trim()
-                      : linkInput.trim()
-                      ? `https://${linkInput.trim()}`
-                      : '';
-                    if (normalized) {
-                      runRichCmd('createLink', normalized);
-                    }
-                    setShowLinkBox(false);
-                    setLinkInput('');
-                  }}
-                  className="btn btn-sm btn-primary text-xs"
+                  onClick={() => onToggleEditText?.()}
+                  className={`btn btn-sm py-0.5 px-2 text-[11px] d-inline-flex align-items-center gap-1 ${
+                    isEditingActiveText ? 'btn-success' : 'btn-outline-primary'
+                  }`}
                 >
-                  Add
+                  {isEditingActiveText ? <Check size={11} /> : <Pencil size={11} />}
+                  <span>{isEditingActiveText ? 'Done Editing' : 'Edit Text'}</span>
                 </button>
               </div>
-            )}
-          </div>
 
-          {isEditingActiveText && (
-            <div className="grid grid-cols-2 gap-2 p-2 rounded border border-slate-200 bg-slate-50">
-              <div>
-                <label className="text-[10px] text-slate-600 block mb-0.5">Selection Color</label>
-                <input
-                  type="color"
-                  className="form-control form-control-color w-100"
-                  defaultValue={s.color || '#1E293B'}
-                  onChange={(e) => runRichCmd('foreColor', e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="text-[10px] text-slate-600 flex items-center justify-between mb-0.5">
-                  <span className="inline-flex items-center gap-1">
-                    <Highlighter size={10} />
-                    <span>Highlight</span>
-                  </span>
+              <div
+                className={`px-2 py-1.5 rounded text-[11px] border flex items-center justify-between gap-1.5 ${
+                  isSelectionActive
+                    ? 'bg-[#F3EFFA] border-[#C4B0E3] text-[#4A2E75]'
+                    : isEditingActiveText
+                    ? 'bg-sky-50 border-sky-200 text-sky-800'
+                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                }`}
+              >
+                <span className="truncate">
+                  {isSelectionActive
+                    ? `Selected: "${(selectionInfo?.selectedText || '').trim().slice(0, 22)}${
+                        (selectionInfo?.selectedText || '').trim().length > 22 ? '…' : ''
+                      }"`
+                    : isEditingActiveText
+                    ? 'Highlight text on canvas to customize selected words.'
+                    : 'Whole box mode · Double-click text to style words.'}
+                </span>
+                {isSelectionActive && onClearTextSelection && (
                   <button
                     type="button"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => runRichCmd('hiliteColor', 'transparent')}
-                    className="text-[10px] text-slate-500 hover:text-slate-800 border-0 bg-transparent p-0"
+                    onClick={() => onClearTextSelection()}
+                    className="btn btn-sm py-0 px-1.5 text-[10px] bg-white border border-[#C4B0E3] text-[#5B3B8C] shrink-0"
+                    title="Switch back to styling whole text box"
                   >
-                    Clear
+                    Whole Box
                   </button>
-                </label>
-                <input
-                  type="color"
-                  className="form-control form-control-color w-100"
-                  defaultValue="#FEF08A"
-                  onChange={(e) => runRichCmd('hiliteColor', e.target.value)}
-                />
+                )}
               </div>
-            </div>
-          )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex gap-1 flex-1">
-                {[
-                  { align: 'left', title: 'Align Left', Icon: AlignLeft },
-                  { align: 'center', title: 'Align Center', Icon: AlignCenter },
-                  { align: 'right', title: 'Align Right', Icon: AlignRight },
-                  { align: 'justify', title: 'Justify', Icon: AlignJustify },
-                ].map(({ align, title, Icon }) => (
+              <div>
+                <div className="flex flex-wrap gap-1">
                   <button
-                    key={align}
                     type="button"
-                    title={title}
+                    title={isSelectionActive ? 'Bold Selected Text' : 'Bold Entire Box'}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => updateStyle({ textAlign: align })}
-                    className={`btn btn-sm p-1.5 flex-1 d-flex justify-content-center ${
-                      (s.textAlign || 'left') === align ? 'btn-dark' : 'btn-outline-secondary'
-                    }`}
-                  >
-                    <Icon size={13} />
-                  </button>
-                ))}
-              </div>
-              <div className="flex gap-1">
-                {[
-                  { vAlign: 'top', title: 'Vertical Top', Icon: AlignVerticalJustifyStart },
-                  { vAlign: 'middle', title: 'Vertical Middle', Icon: AlignVerticalJustifyCenter },
-                  { vAlign: 'bottom', title: 'Vertical Bottom', Icon: AlignVerticalJustifyEnd },
-                ].map(({ vAlign, title, Icon }) => (
-                  <button
-                    key={vAlign}
-                    type="button"
-                    title={title}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => updateStyle({ verticalAlign: vAlign })}
+                    onClick={() => {
+                      if (isSelectionActive) {
+                        applyTypoPatch({ fontWeight: isBoldActive ? '400' : '700' });
+                      } else if (isEditingActiveText) {
+                        runRichCmd('bold');
+                      } else {
+                        updateStyle({ fontWeight: isBoldActive ? '400' : '700' });
+                      }
+                    }}
                     className={`btn btn-sm p-1.5 ${
-                      (s.verticalAlign || 'top') === vAlign ? 'btn-dark' : 'btn-outline-secondary'
+                      isBoldActive ? 'btn-dark' : 'btn-outline-secondary'
                     }`}
                   >
-                    <Icon size={13} />
+                    <Bold size={12} />
                   </button>
-                ))}
-              </div>
-            </div>
-          </div>
+                  <button
+                    type="button"
+                    title={isSelectionActive ? 'Italic Selected Text' : 'Italic Entire Box'}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (isSelectionActive) {
+                        applyTypoPatch({ fontStyle: isItalicActive ? 'normal' : 'italic' });
+                      } else if (isEditingActiveText) {
+                        runRichCmd('italic');
+                      } else {
+                        updateStyle({ fontStyle: isItalicActive ? 'normal' : 'italic' });
+                      }
+                    }}
+                    className={`btn btn-sm p-1.5 ${
+                      isItalicActive ? 'btn-dark' : 'btn-outline-secondary'
+                    }`}
+                  >
+                    <Italic size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title={isSelectionActive ? 'Underline Selected Text' : 'Underline Entire Box'}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (isSelectionActive && onApplyInlineStyle) {
+                        onApplyInlineStyle({ toggleDecoration: 'underline' });
+                      } else if (isEditingActiveText) {
+                        runRichCmd('underline');
+                      } else {
+                        updateStyle({
+                          textDecoration: s.textDecoration === 'underline' ? 'none' : 'underline',
+                        });
+                      }
+                    }}
+                    className={`btn btn-sm p-1.5 ${
+                      activeTypo.isUnderline ? 'btn-dark' : 'btn-outline-secondary'
+                    }`}
+                  >
+                    <Underline size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title={isSelectionActive ? 'Strikethrough Selected Text' : 'Strikethrough Entire Box'}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (isSelectionActive && onApplyInlineStyle) {
+                        onApplyInlineStyle({ toggleDecoration: 'line-through' });
+                      } else if (isEditingActiveText) {
+                        runRichCmd('strikeThrough');
+                      } else {
+                        updateStyle({
+                          textDecoration: s.textDecoration === 'line-through' ? 'none' : 'line-through',
+                        });
+                      }
+                    }}
+                    className={`btn btn-sm p-1.5 ${
+                      activeTypo.isLineThrough ? 'btn-dark' : 'btn-outline-secondary'
+                    }`}
+                  >
+                    <Strikethrough size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Subscript"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => runRichCmd('subscript')}
+                    className={`btn btn-sm p-1.5 ${
+                      activeTypo.isSubscript ? 'btn-dark' : 'btn-outline-secondary'
+                    }`}
+                  >
+                    <Subscript size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Superscript"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => runRichCmd('superscript')}
+                    className={`btn btn-sm p-1.5 ${
+                      activeTypo.isSuperscript ? 'btn-dark' : 'btn-outline-secondary'
+                    }`}
+                  >
+                    <Superscript size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Bullet List"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => runRichCmd('insertUnorderedList')}
+                    className="btn btn-sm btn-outline-secondary p-1.5"
+                  >
+                    <List size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Numbered List"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => runRichCmd('insertOrderedList')}
+                    className="btn btn-sm btn-outline-secondary p-1.5"
+                  >
+                    <ListOrdered size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Insert Hyperlink"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setShowLinkBox((v) => !v)}
+                    className={`btn btn-sm p-1.5 ${showLinkBox ? 'btn-dark' : 'btn-outline-secondary'}`}
+                  >
+                    <LinkIcon size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title={isSelectionActive ? 'Clear Formatting on Selection' : 'Clear Formatting'}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (isEditingActiveText && onClearInlineFormatting) {
+                        onClearInlineFormatting();
+                      } else if (isEditingActiveText) {
+                        runRichCmd('removeFormat');
+                      } else {
+                        const plain = el.text || '';
+                        const escaped = String(plain)
+                          .replace(/&/g, '&amp;')
+                          .replace(/</g, '&lt;')
+                          .replace(/>/g, '&gt;')
+                          .replace(/\n/g, '<br/>');
+                        onUpdateElement(
+                          el.id,
+                          {
+                            html: escaped,
+                            style: {
+                              fontWeight: '400',
+                              fontStyle: 'normal',
+                              textDecoration: 'none',
+                              textTransform: 'none',
+                            },
+                          },
+                          true
+                        );
+                      }
+                    }}
+                    className="btn btn-sm btn-outline-secondary p-1.5"
+                  >
+                    <RemoveFormatting size={12} />
+                  </button>
+                </div>
 
-          <div className="space-y-2">
-            {/* Quick Typography Presets */}
-            <div>
-              <label className="form-label text-[11px] font-semibold text-slate-700 mb-1">
-                Text Style Presets
-              </label>
-              <div className="flex flex-wrap gap-1">
-                {TEXT_STYLE_PRESETS.map((preset) => {
-                  const isActivePreset =
-                    Number(s.fontSize || 13) === preset.fontSize &&
-                    String(s.fontWeight || '400') === preset.fontWeight &&
-                    (s.fontStyle || 'normal') === preset.fontStyle;
-                  return (
+                {showLinkBox && (
+                  <div className="flex gap-1 mt-2">
+                    <input
+                      type="url"
+                      className="form-control form-control-sm text-xs"
+                      placeholder="https://..."
+                      value={linkInput}
+                      onChange={(e) => setLinkInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const normalized = /^https?:\/\//i.test(linkInput.trim())
+                            ? linkInput.trim()
+                            : linkInput.trim()
+                            ? `https://${linkInput.trim()}`
+                            : '';
+                          if (normalized) {
+                            runRichCmd('createLink', normalized);
+                          }
+                          setShowLinkBox(false);
+                          setLinkInput('');
+                        }
+                      }}
+                    />
                     <button
-                      key={preset.id}
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
-                        setFontSizeDraft(null);
-                        setLineHeightDraft(null);
-                        setLetterSpacingDraft(null);
-                        updateStyle({
-                          fontSize: preset.fontSize,
-                          fontWeight: preset.fontWeight,
-                          fontStyle: preset.fontStyle,
-                          lineHeight: preset.lineHeight,
-                          letterSpacing: preset.letterSpacing,
-                        });
-                      }}
-                      className={`btn btn-sm py-0.5 px-1.5 text-[11px] ${
-                        isActivePreset ? 'btn-dark' : 'btn-outline-secondary'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-1.5">
-              <label className="form-label text-xs font-semibold text-slate-700 mb-0">
-                Font Family
-              </label>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setShowFontBrowser((v) => !v)}
-                  className={`btn btn-sm py-0 px-1.5 text-[11px] ${
-                    showFontBrowser ? 'btn-dark' : 'btn-outline-secondary'
-                  }`}
-                >
-                  {showFontBrowser ? 'Hide Previews' : 'Preview Fonts'}
-                </button>
-                <label
-                  className="btn btn-sm btn-outline-primary py-0 px-1.5 text-[11px] d-inline-flex align-items-center gap-1 cursor-pointer mb-0"
-                  title="Upload Custom Font (.ttf, .otf, .woff, .woff2)"
-                >
-                  <Upload size={11} />
-                  <span>{fontUploading ? 'Uploading...' : 'Upload'}</span>
-                  <input
-                    type="file"
-                    accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2"
-                    className="d-none"
-                    disabled={fontUploading}
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      setFontUploading(true);
-                      setFontUploadError('');
-                      try {
-                        const uploaded = await dispatch(
-                          uploadAsset({ file, category: 'font' })
-                        ).unwrap();
-                        const familyName =
-                          uploaded.fontFamilyName || deriveFontFamilyName(uploaded.originalName);
-                        const cssFamily = formatCssFontFamily(familyName);
-                        if (isEditingActiveText && hasActiveTextSelection?.()) {
-                          runRichCmd('fontName', cssFamily);
-                        } else {
-                          updateStyle({ fontFamily: cssFamily });
+                        const normalized = /^https?:\/\//i.test(linkInput.trim())
+                          ? linkInput.trim()
+                          : linkInput.trim()
+                          ? `https://${linkInput.trim()}`
+                          : '';
+                        if (normalized) {
+                          runRichCmd('createLink', normalized);
                         }
-                      } catch (err) {
-                        setFontUploadError(
-                          err?.response?.data?.error ||
-                            err?.message ||
-                            'Font upload failed. Upload .ttf, .otf, .woff, or .woff2.'
-                        );
-                      } finally {
-                        setFontUploading(false);
-                        e.target.value = '';
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
-
-            {fontUploadError && (
-              <div className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1">
-                {fontUploadError}
-              </div>
-            )}
-
-            <select
-              className="form-select form-select-sm text-xs"
-              style={{ fontFamily: s.fontFamily || "'DM Sans', sans-serif" }}
-              value={s.fontFamily || "'DM Sans', sans-serif"}
-              onChange={(e) => {
-                const nextFamily = e.target.value;
-                if (isEditingActiveText && hasActiveTextSelection?.()) {
-                  runRichCmd('fontName', nextFamily);
-                } else {
-                  updateStyle({ fontFamily: nextFamily });
-                }
-              }}
-            >
-              {!allBuiltinFontValues.includes(s.fontFamily || "'DM Sans', sans-serif") &&
-                !customFonts.some((cf) => cf.value === s.fontFamily) &&
-                s.fontFamily && (
-                  <option value={s.fontFamily}>{s.fontFamily.replace(/['"]/g, '')}</option>
-                )}
-              {customFonts.length > 0 && (
-                <optgroup label="Uploaded Custom Fonts">
-                  {customFonts.map((f) => (
-                    <option key={f.id} value={f.value} style={{ fontFamily: f.value }}>
-                      {f.label} ({f.format.toUpperCase()})
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {BUILTIN_FONT_GROUPS.map((grp) => (
-                <optgroup key={grp.label} label={grp.label}>
-                  {grp.fonts.map((f) => (
-                    <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>
-                      {f.label}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-
-            {showFontBrowser && (
-              <div className="p-2 rounded border border-slate-200 bg-slate-50 max-h-56 overflow-y-auto space-y-2.5">
-                {BUILTIN_FONT_GROUPS.map((grp) => (
-                  <div key={grp.label} className="space-y-1">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wide px-0.5">
-                      {grp.label}
-                    </div>
-                    <div className="grid grid-cols-1 gap-1">
-                      {grp.fonts.map((f) => {
-                        const isActiveFont = (s.fontFamily || "'DM Sans', sans-serif") === f.value;
-                        return (
-                          <button
-                            key={f.value}
-                            type="button"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => {
-                              if (isEditingActiveText && hasActiveTextSelection?.()) {
-                                runRichCmd('fontName', f.value);
-                              } else {
-                                updateStyle({ fontFamily: f.value });
-                              }
-                            }}
-                            className={`w-100 text-left px-2 py-1 rounded border text-xs flex items-center justify-between gap-2 ${
-                              isActiveFont
-                                ? 'bg-[#F3EFFA] border-[#5B3B8C] text-[#5B3B8C]'
-                                : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
-                            }`}
-                          >
-                            <span className="truncate" style={{ fontFamily: f.value, fontSize: '12px' }}>
-                              {f.label.split(' (')[0]}
-                            </span>
-                            <span
-                              className="text-[11px] text-slate-500 shrink-0"
-                              style={{ fontFamily: f.value }}
-                            >
-                              Aa अआ
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                        setShowLinkBox(false);
+                        setLinkInput('');
+                      }}
+                      className="btn btn-sm btn-primary text-xs"
+                    >
+                      Add
+                    </button>
                   </div>
-                ))}
+                )}
               </div>
-            )}
 
-            {customFonts.length > 0 && (
-              <div className="space-y-1 p-1.5 rounded border border-slate-200 bg-slate-50 max-h-24 overflow-y-auto">
-                <div className="text-[10px] font-semibold text-slate-500 px-0.5">
-                  Uploaded Custom Fonts ({customFonts.length})
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex gap-1 flex-1">
+                    {[
+                      { align: 'left', title: 'Align Left', Icon: AlignLeft },
+                      { align: 'center', title: 'Align Center', Icon: AlignCenter },
+                      { align: 'right', title: 'Align Right', Icon: AlignRight },
+                      { align: 'justify', title: 'Justify', Icon: AlignJustify },
+                    ].map(({ align, title, Icon }) => (
+                      <button
+                        key={align}
+                        type="button"
+                        title={title}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => updateStyle({ textAlign: align })}
+                        className={`btn btn-sm p-1 flex-1 d-flex justify-content-center ${
+                          (s.textAlign || 'left') === align ? 'btn-dark' : 'btn-outline-secondary'
+                        }`}
+                      >
+                        <Icon size={12} />
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-1">
+                    {[
+                      { vAlign: 'top', title: 'Vertical Top', Icon: AlignVerticalJustifyStart },
+                      { vAlign: 'middle', title: 'Vertical Middle', Icon: AlignVerticalJustifyCenter },
+                      { vAlign: 'bottom', title: 'Vertical Bottom', Icon: AlignVerticalJustifyEnd },
+                    ].map(({ vAlign, title, Icon }) => (
+                      <button
+                        key={vAlign}
+                        type="button"
+                        title={title}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => updateStyle({ verticalAlign: vAlign })}
+                        className={`btn btn-sm p-1 ${
+                          (s.verticalAlign || 'top') === vAlign ? 'btn-dark' : 'btn-outline-secondary'
+                        }`}
+                      >
+                        <Icon size={12} />
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                {customFonts.map((cf) => {
-                  const isActive = (s.fontFamily || '') === cf.value;
-                  return (
-                    <div
-                      key={cf.id}
-                      className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded text-[11px] ${
-                        isActive ? 'bg-[#F3EFFA] text-[#5B3B8C] font-semibold' : 'bg-white text-slate-700'
+              </div>
+
+              <div className="space-y-2">
+                {/* Quick Typography Presets */}
+                <div>
+                  <label className="form-label text-[11px] font-semibold text-slate-700 mb-1">
+                    {isSelectionActive ? 'Selection Style Presets' : 'Text Style Presets'}
+                  </label>
+                  <div className="flex flex-wrap gap-1">
+                    {TEXT_STYLE_PRESETS.map((preset) => {
+                      const isActivePreset =
+                        Number(activeTypo.fontSize || 13) === preset.fontSize &&
+                        curWeightNum === preset.fontWeight &&
+                        activeTypo.fontStyle === preset.fontStyle;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setFontSizeDraft(null);
+                            setLineHeightDraft(null);
+                            setLetterSpacingDraft(null);
+                            if (isSelectionActive && onApplyInlineStyle) {
+                              onApplyInlineStyle({
+                                fontSize: preset.fontSize,
+                                fontWeight: preset.fontWeight,
+                                fontStyle: preset.fontStyle,
+                                letterSpacing: preset.letterSpacing,
+                              });
+                            } else {
+                              updateStyle({
+                                fontSize: preset.fontSize,
+                                fontWeight: preset.fontWeight,
+                                fontStyle: preset.fontStyle,
+                                lineHeight: preset.lineHeight,
+                                letterSpacing: preset.letterSpacing,
+                              });
+                            }
+                          }}
+                          className={`btn btn-sm py-0.5 px-1.5 text-[10px] ${
+                            isActivePreset ? 'btn-dark' : 'btn-outline-secondary'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-1.5">
+                  <label className="form-label text-[11px] font-semibold text-slate-700 mb-0">
+                    {isSelectionActive ? 'Selection Font Family' : 'Font Family'}
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setShowFontBrowser((v) => !v)}
+                      className={`btn btn-sm py-0 px-1.5 text-[10px] ${
+                        showFontBrowser ? 'btn-dark' : 'btn-outline-secondary'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          if (isEditingActiveText && hasActiveTextSelection?.()) {
-                            runRichCmd('fontName', cf.value);
-                          } else {
-                            updateStyle({ fontFamily: cf.value });
+                      {showFontBrowser ? 'Hide' : 'Preview'}
+                    </button>
+                    <label
+                      className="btn btn-sm btn-outline-primary py-0 px-1.5 text-[10px] d-inline-flex align-items-center gap-1 cursor-pointer mb-0"
+                      title="Upload Custom Font (.ttf, .otf, .woff, .woff2)"
+                    >
+                      <Upload size={10} />
+                      <span>{fontUploading ? '...' : 'Upload'}</span>
+                      <input
+                        type="file"
+                        accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2"
+                        className="d-none"
+                        disabled={fontUploading}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          setFontUploading(true);
+                          setFontUploadError('');
+                          try {
+                            const uploaded = await dispatch(
+                              uploadAsset({ file, category: 'font' })
+                            ).unwrap();
+                            const familyName =
+                              uploaded.fontFamilyName || deriveFontFamilyName(uploaded.originalName);
+                            const cssFamily = formatCssFontFamily(familyName);
+                            applyTypoPatch({ fontFamily: cssFamily });
+                          } catch (err) {
+                            setFontUploadError(
+                              err?.response?.data?.error ||
+                                err?.message ||
+                                'Font upload failed. Upload .ttf, .otf, .woff, or .woff2.'
+                            );
+                          } finally {
+                            setFontUploading(false);
+                            e.target.value = '';
                           }
                         }}
-                        className="border-0 bg-transparent p-0 text-left truncate flex-1"
-                        style={{ fontFamily: cf.value, color: 'inherit' }}
-                        title={`Apply ${cf.label}`}
-                      >
-                        {cf.label}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => dispatch(deleteAsset(cf.id))}
-                        className="btn btn-sm border-0 bg-transparent text-slate-400 hover:text-red-600 p-0"
-                        title={`Delete ${cf.label}`}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                      />
+                    </label>
+                  </div>
+                </div>
 
-            {/* Figma-Style Font Weight/Style & Text Case */}
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="form-label text-[11px] text-slate-600 mb-0.5">Font Style</label>
+                {fontUploadError && (
+                  <div className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1">
+                    {fontUploadError}
+                  </div>
+                )}
+
                 <select
                   className="form-select form-select-sm text-xs"
-                  value={`${s.fontWeight === 'bold' ? '700' : s.fontWeight || '400'}|${
-                    s.fontStyle === 'italic' ? 'italic' : 'normal'
-                  }`}
-                  onChange={(e) => {
-                    const [w, st] = e.target.value.split('|');
-                    updateStyle({ fontWeight: w, fontStyle: st });
-                  }}
+                  style={{ fontFamily: activeTypo.fontFamily || "'DM Sans', sans-serif" }}
+                  value={activeTypo.fontFamily || "'DM Sans', sans-serif"}
+                  onChange={(e) => applyTypoPatch({ fontFamily: e.target.value })}
                 >
-                  {!FONT_STYLE_OPTIONS.some(
-                    (o) =>
-                      `${o.weight}|${o.style}` ===
-                      `${s.fontWeight === 'bold' ? '700' : s.fontWeight || '400'}|${
-                        s.fontStyle === 'italic' ? 'italic' : 'normal'
-                      }`
-                  ) && (
-                    <option
-                      value={`${s.fontWeight === 'bold' ? '700' : s.fontWeight || '400'}|${
-                        s.fontStyle === 'italic' ? 'italic' : 'normal'
-                      }`}
-                    >
-                      Custom ({s.fontWeight || '400'})
-                    </option>
+                  {!allBuiltinFontValues.includes(activeTypo.fontFamily || "'DM Sans', sans-serif") &&
+                    !customFonts.some((cf) => cf.value === activeTypo.fontFamily) &&
+                    activeTypo.fontFamily && (
+                      <option value={activeTypo.fontFamily}>
+                        {activeTypo.fontFamily.replace(/['"]/g, '')}
+                      </option>
+                    )}
+                  {customFonts.length > 0 && (
+                    <optgroup label="Uploaded Custom Fonts">
+                      {customFonts.map((f) => (
+                        <option key={f.id} value={f.value} style={{ fontFamily: f.value }}>
+                          {f.label} ({f.format.toUpperCase()})
+                        </option>
+                      ))}
+                    </optgroup>
                   )}
-                  {FONT_STYLE_OPTIONS.map((opt) => (
-                    <option key={`${opt.weight}|${opt.style}`} value={`${opt.weight}|${opt.style}`}>
-                      {opt.label}
-                    </option>
+                  {BUILTIN_FONT_GROUPS.map((grp) => (
+                    <optgroup key={grp.label} label={grp.label}>
+                      {grp.fonts.map((f) => (
+                        <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>
+                          {f.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
-              </div>
-              <div>
-                <label className="form-label text-[11px] text-slate-600 mb-0.5">Text Case</label>
-                <div className="flex gap-1">
-                  {[
-                    { id: 'none', label: '—', title: 'As Typed' },
-                    { id: 'uppercase', label: 'AA', title: 'UPPERCASE' },
-                    { id: 'lowercase', label: 'aa', title: 'lowercase' },
-                    { id: 'capitalize', label: 'Aa', title: 'Capitalize Words' },
-                  ].map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      title={c.title}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => updateStyle({ textTransform: c.id })}
-                      className={`btn btn-sm py-1 px-1 flex-1 text-[11px] ${
-                        (s.textTransform || 'none') === c.id ? 'btn-dark' : 'btn-outline-secondary'
-                      }`}
+
+                {showFontBrowser && (
+                  <div className="p-2 rounded border border-slate-200 bg-slate-50 max-h-52 overflow-y-auto space-y-2">
+                    {BUILTIN_FONT_GROUPS.map((grp) => (
+                      <div key={grp.label} className="space-y-1">
+                        <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wide px-0.5">
+                          {grp.label}
+                        </div>
+                        <div className="grid grid-cols-1 gap-1">
+                          {grp.fonts.map((f) => {
+                            const isActiveFont =
+                              (activeTypo.fontFamily || "'DM Sans', sans-serif") === f.value;
+                            return (
+                              <button
+                                key={f.value}
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => applyTypoPatch({ fontFamily: f.value })}
+                                className={`w-100 text-left px-2 py-1 rounded border text-xs flex items-center justify-between gap-2 ${
+                                  isActiveFont
+                                    ? 'bg-[#F3EFFA] border-[#5B3B8C] text-[#5B3B8C]'
+                                    : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
+                                }`}
+                              >
+                                <span className="truncate" style={{ fontFamily: f.value, fontSize: '12px' }}>
+                                  {f.label.split(' (')[0]}
+                                </span>
+                                <span
+                                  className="text-[11px] text-slate-500 shrink-0"
+                                  style={{ fontFamily: f.value }}
+                                >
+                                  Aa अआ
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {customFonts.length > 0 && (
+                  <div className="space-y-1 p-1.5 rounded border border-slate-200 bg-slate-50 max-h-24 overflow-y-auto">
+                    <div className="text-[10px] font-semibold text-slate-500 px-0.5">
+                      Uploaded Custom Fonts ({customFonts.length})
+                    </div>
+                    {customFonts.map((cf) => {
+                      const isActive = (activeTypo.fontFamily || '') === cf.value;
+                      return (
+                        <div
+                          key={cf.id}
+                          className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded text-[11px] ${
+                            isActive ? 'bg-[#F3EFFA] text-[#5B3B8C] font-semibold' : 'bg-white text-slate-700'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyTypoPatch({ fontFamily: cf.value })}
+                            className="border-0 bg-transparent p-0 text-left truncate flex-1"
+                            style={{ fontFamily: cf.value, color: 'inherit' }}
+                            title={`Apply ${cf.label}`}
+                          >
+                            {cf.label}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => dispatch(deleteAsset(cf.id))}
+                            className="btn btn-sm border-0 bg-transparent text-slate-400 hover:text-red-600 p-0"
+                            title={`Delete ${cf.label}`}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Font Weight, Font Style (Normal/Italic) & Text Case */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                      {isSelectionActive ? 'Selection Weight' : 'Font Weight'}
+                    </label>
+                    <select
+                      className="form-select form-select-sm text-xs"
+                      value={curWeightNum}
+                      onChange={(e) => applyTypoPatch({ fontWeight: e.target.value })}
                     >
-                      {c.label}
+                      {!FONT_WEIGHT_OPTIONS.some((o) => o.value === curWeightNum) && (
+                        <option value={curWeightNum}>Weight ({curWeightNum})</option>
+                      )}
+                      {FONT_WEIGHT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                      {isSelectionActive ? 'Selection Style' : 'Font Style'}
+                    </label>
+                    <select
+                      className="form-select form-select-sm text-xs"
+                      value={activeTypo.fontStyle || 'normal'}
+                      onChange={(e) => applyTypoPatch({ fontStyle: e.target.value })}
+                    >
+                      <option value="normal">Normal</option>
+                      <option value="italic">Italic</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                    {isSelectionActive ? 'Selection Text Case' : 'Text Case'}
+                  </label>
+                  <div className="flex gap-1">
+                    {[
+                      { id: 'none', label: '—', title: 'As Typed' },
+                      { id: 'uppercase', label: 'AA', title: 'UPPERCASE' },
+                      { id: 'lowercase', label: 'aa', title: 'lowercase' },
+                      { id: 'capitalize', label: 'Aa', title: 'Capitalize Words' },
+                    ].map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        title={c.title}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => applyTypoPatch({ textTransform: c.id })}
+                        className={`btn btn-sm py-0.5 px-1 flex-1 text-[11px] ${
+                          (activeTypo.textTransform || 'none') === c.id
+                            ? 'btn-dark'
+                            : 'btn-outline-secondary'
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                    {isSelectionActive ? 'Selection Size (px)' : 'Font Size (px)'}
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      title="Decrease Font Size"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        const next = Math.max(8, Number(activeTypo.fontSize || 13) - 1);
+                        setFontSizeDraft(null);
+                        applyTypoPatch({ fontSize: next });
+                      }}
+                      className="btn btn-sm btn-outline-secondary px-1.5 py-0.5"
+                    >
+                      <Minus size={11} />
+                    </button>
+                    <input
+                      type="number"
+                      min={8}
+                      max={140}
+                      className="form-control form-control-sm tabular-nums text-center px-1"
+                      value={fontSizeDraft !== null ? fontSizeDraft : String(activeTypo.fontSize || 13)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setFontSizeDraft(raw);
+                        if (raw !== '' && !Number.isNaN(Number(raw))) {
+                          const num = Number(raw);
+                          if (num >= 6) applyTypoPatch({ fontSize: Math.min(140, num) });
+                        }
+                      }}
+                      onBlur={() => {
+                        if (fontSizeDraft !== null) {
+                          const parsed = Number(fontSizeDraft);
+                          applyTypoPatch({
+                            fontSize:
+                              fontSizeDraft === '' || Number.isNaN(parsed)
+                                ? 13
+                                : Math.max(8, Math.min(140, parsed)),
+                          });
+                        }
+                        setFontSizeDraft(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      title="Increase Font Size"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        const next = Math.min(140, Number(activeTypo.fontSize || 13) + 1);
+                        setFontSizeDraft(null);
+                        applyTypoPatch({ fontSize: next });
+                      }}
+                      className="btn btn-sm btn-outline-secondary px-1.5 py-0.5"
+                    >
+                      <Plus size={11} />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                    {isSelectionActive ? 'Letter Spacing (px)' : 'Letter Spacing'}
+                  </label>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={-4}
+                    max={20}
+                    className="form-control form-control-sm tabular-nums"
+                    value={
+                      letterSpacingDraft !== null
+                        ? letterSpacingDraft
+                        : String(activeTypo.letterSpacing ?? 0)
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setLetterSpacingDraft(raw);
+                      if (raw !== '' && raw !== '-' && !Number.isNaN(Number(raw))) {
+                        applyTypoPatch({ letterSpacing: Math.max(-4, Math.min(20, Number(raw))) });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (letterSpacingDraft !== null) {
+                        const parsed = Number(letterSpacingDraft);
+                        applyTypoPatch({
+                          letterSpacing:
+                            letterSpacingDraft === '' || Number.isNaN(parsed)
+                              ? 0
+                              : Math.max(-4, Math.min(20, parsed)),
+                        });
+                      }
+                      setLetterSpacingDraft(null);
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="form-label text-[11px] text-slate-600 mb-0.5">Line Height</label>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0.8}
+                    max={3}
+                    className="form-control form-control-sm tabular-nums"
+                    value={lineHeightDraft !== null ? lineHeightDraft : String(s.lineHeight ?? 1.5)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setLineHeightDraft(raw);
+                      if (raw !== '' && !Number.isNaN(Number(raw))) {
+                        const num = Number(raw);
+                        if (num >= 0.8) updateStyle({ lineHeight: Math.min(3, num) });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (lineHeightDraft !== null) {
+                        const parsed = Number(lineHeightDraft);
+                        updateStyle({
+                          lineHeight:
+                            lineHeightDraft === '' || Number.isNaN(parsed)
+                              ? 1.5
+                              : Math.max(0.8, Math.min(3, parsed)),
+                        });
+                      }
+                      setLineHeightDraft(null);
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="form-label text-[11px] text-slate-600 mb-0.5">Padding (px)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={64}
+                    className="form-control form-control-sm tabular-nums"
+                    value={paddingDraft !== null ? paddingDraft : String(s.padding ?? 4)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setPaddingDraft(raw);
+                      if (raw !== '' && !Number.isNaN(Number(raw))) {
+                        updateStyle({ padding: Math.max(0, Math.min(64, Number(raw))) });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (paddingDraft !== null) {
+                        const parsed = Number(paddingDraft);
+                        updateStyle({
+                          padding:
+                            paddingDraft === '' || Number.isNaN(parsed)
+                              ? 0
+                              : Math.max(0, Math.min(64, parsed)),
+                        });
+                      }
+                      setPaddingDraft(null);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Text Color & Selection Highlight */}
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                      {isSelectionActive ? 'Selection Color' : 'Text Color'}
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="color"
+                        className="form-control form-control-color shrink-0"
+                        value={activeTypo.color || '#1E293B'}
+                        onChange={(e) => applyTypoPatch({ color: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="form-control form-control-sm font-mono-tabular text-xs"
+                        value={activeTypo.color || '#1E293B'}
+                        onChange={(e) => applyTypoPatch({ color: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-600 flex items-center justify-between mb-0.5">
+                      <span className="inline-flex items-center gap-1">
+                        <Highlighter size={10} />
+                        <span>Highlight</span>
+                      </span>
+                      {isEditingActiveText && (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (isSelectionActive && onApplyInlineStyle) {
+                              onApplyInlineStyle({ backgroundColor: 'transparent' });
+                            } else {
+                              runRichCmd('hiliteColor', 'transparent');
+                            }
+                          }}
+                          className="text-[10px] text-slate-500 hover:text-slate-800 border-0 bg-transparent p-0"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </label>
+                    <input
+                      type="color"
+                      disabled={!isEditingActiveText}
+                      title={
+                        isEditingActiveText
+                          ? 'Highlight selected text'
+                          : 'Enter Edit Text mode to highlight words'
+                      }
+                      className="form-control form-control-color w-100"
+                      value={activeTypo.backgroundColor || '#FEF08A'}
+                      onChange={(e) => {
+                        if (isSelectionActive && onApplyInlineStyle) {
+                          onApplyInlineStyle({ backgroundColor: e.target.value });
+                        } else {
+                          runRichCmd('hiliteColor', e.target.value);
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {COLOR_PRESETS.map((hex) => (
+                    <button
+                      key={`txt-${hex}`}
+                      type="button"
+                      title={hex}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyTypoPatch({ color: hex })}
+                      style={{
+                        width: 18,
+                        height: 18,
+                        borderRadius: 4,
+                        backgroundColor: hex,
+                        border:
+                          (activeTypo.color || '').toUpperCase() === hex.toUpperCase()
+                            ? '2px solid #5B3B8C'
+                            : '1px solid #CBD5E1',
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="form-label text-[11px] text-slate-600 mb-0.5">
+                  Insert Special Character
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {SPECIAL_CHARS.map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        runRichCmd('insertText', ch);
+                      }}
+                      className="btn btn-sm btn-outline-secondary px-1.5 py-0.5 text-xs"
+                    >
+                      {ch}
                     </button>
                   ))}
                 </div>
               </div>
             </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="form-label text-xs text-slate-600 mb-1">Font Size (px)</label>
-              <input
-                type="number"
-                min={8}
-                max={140}
-                className="form-control form-control-sm tabular-nums"
-                value={fontSizeDraft !== null ? fontSizeDraft : String(s.fontSize || 13)}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setFontSizeDraft(raw);
-                  if (raw !== '' && !Number.isNaN(Number(raw))) {
-                    const num = Number(raw);
-                    if (num >= 6) updateStyle({ fontSize: Math.min(140, num) });
-                  }
-                }}
-                onBlur={() => {
-                  if (fontSizeDraft !== null) {
-                    const parsed = Number(fontSizeDraft);
-                    updateStyle({
-                      fontSize:
-                        fontSizeDraft === '' || Number.isNaN(parsed)
-                          ? 13
-                          : Math.max(8, Math.min(140, parsed)),
-                    });
-                  }
-                  setFontSizeDraft(null);
-                }}
-              />
-            </div>
-            <div>
-              <label className="form-label text-xs text-slate-600 mb-1">Line Height</label>
-              <input
-                type="number"
-                step={0.05}
-                min={0.8}
-                max={3}
-                className="form-control form-control-sm tabular-nums"
-                value={lineHeightDraft !== null ? lineHeightDraft : String(s.lineHeight ?? 1.5)}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setLineHeightDraft(raw);
-                  if (raw !== '' && !Number.isNaN(Number(raw))) {
-                    const num = Number(raw);
-                    if (num >= 0.8) updateStyle({ lineHeight: Math.min(3, num) });
-                  }
-                }}
-                onBlur={() => {
-                  if (lineHeightDraft !== null) {
-                    const parsed = Number(lineHeightDraft);
-                    updateStyle({
-                      lineHeight:
-                        lineHeightDraft === '' || Number.isNaN(parsed)
-                          ? 1.5
-                          : Math.max(0.8, Math.min(3, parsed)),
-                    });
-                  }
-                  setLineHeightDraft(null);
-                }}
-              />
-            </div>
-            <div>
-              <label className="form-label text-xs text-slate-600 mb-1">Letter Spacing</label>
-              <input
-                type="number"
-                step={0.5}
-                min={-4}
-                max={20}
-                className="form-control form-control-sm tabular-nums"
-                value={
-                  letterSpacingDraft !== null ? letterSpacingDraft : String(s.letterSpacing ?? 0)
-                }
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setLetterSpacingDraft(raw);
-                  if (raw !== '' && raw !== '-' && !Number.isNaN(Number(raw))) {
-                    updateStyle({ letterSpacing: Math.max(-4, Math.min(20, Number(raw))) });
-                  }
-                }}
-                onBlur={() => {
-                  if (letterSpacingDraft !== null) {
-                    const parsed = Number(letterSpacingDraft);
-                    updateStyle({
-                      letterSpacing:
-                        letterSpacingDraft === '' || Number.isNaN(parsed)
-                          ? 0
-                          : Math.max(-4, Math.min(20, parsed)),
-                    });
-                  }
-                  setLetterSpacingDraft(null);
-                }}
-              />
-            </div>
-            <div>
-              <label className="form-label text-xs text-slate-600 mb-1">Padding (px)</label>
-              <input
-                type="number"
-                min={0}
-                max={64}
-                className="form-control form-control-sm tabular-nums"
-                value={paddingDraft !== null ? paddingDraft : String(s.padding ?? 4)}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setPaddingDraft(raw);
-                  if (raw !== '' && !Number.isNaN(Number(raw))) {
-                    updateStyle({ padding: Math.max(0, Math.min(64, Number(raw))) });
-                  }
-                }}
-                onBlur={() => {
-                  if (paddingDraft !== null) {
-                    const parsed = Number(paddingDraft);
-                    updateStyle({
-                      padding:
-                        paddingDraft === '' || Number.isNaN(parsed)
-                          ? 0
-                          : Math.max(0, Math.min(64, parsed)),
-                    });
-                  }
-                  setPaddingDraft(null);
-                }}
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="form-label text-xs text-slate-600 mb-1">Base Text Color</label>
-            <div className="flex items-center gap-2">
-              <input
-                type="color"
-                className="form-control form-control-color"
-                value={s.color || '#1E293B'}
-                onChange={(e) => updateStyle({ color: e.target.value })}
-              />
-              <input
-                type="text"
-                className="form-control form-control-sm font-mono-tabular text-xs"
-                value={s.color || '#1E293B'}
-                onChange={(e) => updateStyle({ color: e.target.value })}
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="form-label text-xs text-slate-600 mb-1">
-              Insert Special Character
-            </label>
-            <div className="flex flex-wrap gap-1">
-              {SPECIAL_CHARS.map((ch) => (
-                <button
-                  key={ch}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    runRichCmd('insertText', ch);
-                  }}
-                  className="btn btn-sm btn-outline-secondary px-2 py-0.5 text-xs"
-                >
-                  {ch}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* Image / Logo Card Controls */}
       {isImageLike && (
