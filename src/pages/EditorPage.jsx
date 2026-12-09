@@ -16,7 +16,6 @@ import {
   Type,
   Heading1,
   Table as TableIcon,
-  BarChart3,
   Trash2,
   Upload,
   MousePointer2,
@@ -632,33 +631,6 @@ export default function EditorPage() {
           fontSize: 12,
           color: '#1E293B',
           borderColor: '#CBD5E1',
-        },
-      })
-    );
-  };
-
-  const insertStatCards = () => {
-    const isHi = activePage?.language === 'hi';
-    dispatch(
-      addElement({
-        type: 'stat-cards',
-        semanticRole: 'stat-cards',
-        x: 78,
-        y: 470,
-        w: 638,
-        h: 148,
-        zIndex: (activePage?.elements?.length || 1) + 5,
-        cards: [
-          { id: 'sc1', iconKey: 'pie', iconColor: '#C83B54', label: isHi ? 'सेक्टर' : 'Sectors', value: '07' },
-          { id: 'sc2', iconKey: 'building', iconColor: '#6D4294', label: isHi ? 'विभाग' : 'Departments', value: '61' },
-          { id: 'sc3', iconKey: 'network', iconColor: '#D63E4F', label: isHi ? 'योजनाएं' : 'Schemes', value: '194' },
-          { id: 'sc4', iconKey: 'kpi', iconColor: '#13A3A3', label: isHi ? 'संकेतक' : 'Indicators', value: '1240' },
-        ],
-        style: {
-          fontFamily: isHi ? "'Noto Sans Devanagari', sans-serif" : "'DM Sans', sans-serif",
-          fontSize: 13,
-          color: '#1F2430',
-          backgroundGradient: 'linear-gradient(90deg, #8B5BB0 0%, #D96497 55%, #8D5DB2 100%)',
         },
       })
     );
@@ -1863,18 +1835,10 @@ export default function EditorPage() {
                   <button
                     type="button"
                     onClick={insertTable}
-                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
+                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start col-span-2"
                   >
                     <TableIcon size={13} />
                     <span>Table</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={insertStatCards}
-                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
-                  >
-                    <BarChart3 size={13} />
-                    <span>Stat Cards</span>
                   </button>
                 </div>
               </div>
