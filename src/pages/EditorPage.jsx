@@ -33,9 +33,14 @@ import {
   Ungroup,
   ClipboardCopy,
   ClipboardPaste,
-  ChevronDown,
-  ChevronRight,
   Layers,
+  PenTool,
+  Hand,
+  Pencil,
+  Ruler,
+  Paintbrush,
+  RotateCw,
+  FolderOpen,
 } from 'lucide-react';
 import {
   loadDocumentForEdit,
@@ -59,6 +64,13 @@ import {
   groupSelectedElements,
   ungroupSelectedElements,
   renameGroup,
+  toggleGroupCollapsed,
+  renameElementLayer,
+  reorderLayerDragDrop,
+  resetElementTransform,
+  copyElementStyle,
+  pasteElementStyle,
+  updatePageGuides,
   applySharedDesignToAllPages,
   deleteElement,
   deleteSelectedElements,
@@ -82,12 +94,27 @@ import { getPageDimensions } from '../components/renderer/DocumentPageRenderer';
 import { BrandVector } from '../components/renderer/BrandVectors';
 import { ShapeToolIcon } from '../components/renderer/ShapeVisual';
 import { ALL_SHAPE_ITEMS, SHAPE_CATEGORIES, createShapeElement } from '../shared/shapeCatalog';
+import {
+  buildCustomSvgPathD,
+  convertElementToCustomShape,
+  createCustomShapeElement,
+  deleteNodesFromPath,
+  refitCustomShapeBounds,
+  simplifyAndSmoothFreehandPoints,
+} from '../shared/customShapeHelpers';
+import { resolvePageBackgroundCss } from '../shared/styleHelpers';
 import { isFontAsset } from '../shared/fontCatalog';
 import EditableCanvasElement from '../components/editor/EditableCanvasElement';
 import PropertiesPanel from '../components/editor/PropertiesPanel';
 import SwitchTemplateModal from '../components/editor/SwitchTemplateModal';
 import PreviewAndExportModal from '../components/editor/PreviewAndExportModal';
 import VersionHistoryModal from '../components/editor/VersionHistoryModal';
+import {
+  CanvasGuideLinesOverlay,
+  CanvasRulersBar,
+} from '../components/editor/CanvasRulersAndGuides';
+import CanvasContextMenu from '../components/editor/CanvasContextMenu';
+import LayersPanel from '../components/editor/LayersPanel';
 
 const BUILTIN_EMBLEMS = [
   { src: 'svg:nic-logo-dark', label: 'NIC (Dark)', darkBg: false, w: 170, h: 46 },
@@ -108,6 +135,7 @@ export default function EditorPage() {
     selectedElementId,
     selectedElementIds = [],
     clipboardElements = [],
+    clipboardStyle = null,
     zoom,
     loading,
     error,
@@ -128,19 +156,28 @@ export default function EditorPage() {
   const [customTplName, setCustomTplName] = useState('');
   const [toastMsg, setToastMsg] = useState('');
 
-  // Figma-style canvas tool state
+  // Studio canvas tool state
   const [activeTool, setActiveTool] = useState({ mode: 'select', shapeMeta: null, isHeading: false });
+  const [leftTab, setLeftTab] = useState('insert'); // 'insert' | 'assets' | 'layers'
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
+  const [showRulers, setShowRulers] = useState(true);
+  const [cursorCanvasPos, setCursorCanvasPos] = useState(null);
   const [snapGuides, setSnapGuides] = useState([]);
   const [drawBox, setDrawBox] = useState(null);
   const [marqueeBox, setMarqueeBox] = useState(null);
-  const [collapsedGroups, setCollapsedGroups] = useState({});
+  const [freehandPoints, setFreehandPoints] = useState(null);
+  const [spacePressed, setSpacePressed] = useState(false);
+  const [contextMenu, setContextMenu] = useState(null);
   const [showAllShapesMenu, setShowAllShapesMenu] = useState(false);
   const [shapeSearch, setShapeSearch] = useState('');
   const [assetSearch, setAssetSearch] = useState('');
   const [editingTextId, setEditingTextId] = useState(null);
   const [textSelectionInfo, setTextSelectionInfo] = useState(null);
+  const [editingPointsId, setEditingPointsId] = useState(null);
+  const [pointToolMode, setPointToolMode] = useState('edit');
+  const [pointSelection, setPointSelection] = useState({ elementId: null, nodeIds: [], segIdx: null });
+  const [penDraft, setPenDraft] = useState(null);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('patrika_editor_left_width'));
@@ -161,6 +198,7 @@ export default function EditorPage() {
   });
   const [resizingSide, setResizingSide] = useState(null);
   const canvasSheetRef = useRef(null);
+  const canvasViewportRef = useRef(null);
   const activeRichRef = useRef({
     id: null,
     execCommand: null,
@@ -221,7 +259,18 @@ export default function EditorPage() {
       setEditingTextId(null);
       setTextSelectionInfo(null);
     }
-  }, [selectedElementId, selectedElementIds.length, editingTextId]);
+    if (editingPointsId && (selectedElementIds.length !== 1 || selectedElementId !== editingPointsId)) {
+      setEditingPointsId(null);
+      setPointToolMode('edit');
+      setPointSelection({ elementId: null, nodeIds: [], segIdx: null });
+    }
+  }, [selectedElementId, selectedElementIds.length, editingTextId, editingPointsId]);
+
+  useEffect(() => {
+    if (activeTool.mode !== 'custom-shape' && penDraft) {
+      setPenDraft(null);
+    }
+  }, [activeTool.mode, penDraft]);
 
   useEffect(() => {
     if (id) {
@@ -247,7 +296,7 @@ export default function EditorPage() {
   const selectedElsForKeys =
     activePageForKeys?.elements?.filter((el) => selectedIdSetForKeys.has(el.id)) || [];
 
-  // Keyboard shortcuts (Select, Shape tools, Group/Ungroup, Nudge, Layer order, Undo/Redo, Duplicate/Clone, Copy/Paste)
+  // Keyboard shortcuts (Select, Hand, Freehand, Shape tools, Group/Ungroup, Style Copy/Paste, Nudge & Resize, Layer order, Undo/Redo)
   useEffect(() => {
     const onKeyDown = (e) => {
       const target = e.target;
@@ -271,9 +320,40 @@ export default function EditorPage() {
 
       if (isTyping) return;
 
+      if (e.code === 'Space' && !e.repeat) {
+        e.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
+
       if (e.key === 'Escape') {
+        setContextMenu(null);
+        if (penDraft) {
+          setPenDraft(null);
+          setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
+          return;
+        }
+        if (editingPointsId) {
+          setEditingPointsId(null);
+          setPointToolMode('edit');
+          setPointSelection({ elementId: null, nodeIds: [], segIdx: null });
+          return;
+        }
         setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
         setShowAllShapesMenu(false);
+        return;
+      }
+
+      if (e.key === 'Enter' && penDraft && penDraft.nodes.length >= 2) {
+        e.preventDefault();
+        const created = createCustomShapeElement(
+          penDraft.nodes,
+          penDraft.nodes.length >= 3,
+          (activePageForKeys?.elements?.length || 1) + 4
+        );
+        if (created) dispatch(addElement(created));
+        setPenDraft(null);
+        setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
         return;
       }
 
@@ -281,6 +361,20 @@ export default function EditorPage() {
         const keyLower = e.key.toLowerCase();
         if (keyLower === 'v') {
           setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
+          return;
+        }
+        if (keyLower === 'h') {
+          setActiveTool({ mode: 'hand', shapeMeta: null, isHeading: false });
+          return;
+        }
+        if (keyLower === 'f') {
+          setPenDraft(null);
+          setActiveTool({ mode: 'freehand', shapeMeta: null, isHeading: false });
+          return;
+        }
+        if (keyLower === 'p') {
+          setPenDraft(null);
+          setActiveTool({ mode: 'custom-shape', shapeMeta: null, isHeading: false });
           return;
         }
         if (keyLower === 't') {
@@ -304,6 +398,23 @@ export default function EditorPage() {
         }
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'c') {
+        if (selectedElsForKeys.length > 0) {
+          e.preventDefault();
+          dispatch(copyElementStyle());
+          setToastMsg('Copied element style (Ctrl+Alt+V to paste style).');
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'v') {
+        if (selectedElsForKeys.length > 0) {
+          e.preventDefault();
+          dispatch(pasteElementStyle());
+        }
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         dispatch(undoEdit());
@@ -322,6 +433,12 @@ export default function EditorPage() {
         if (selectedElsForKeys.some((el) => el.groupId)) {
           e.preventDefault();
           dispatch(ungroupSelectedElements());
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+        if (selectedElsForKeys.length > 0) {
+          e.preventDefault();
+          dispatch(copySelectedElement());
+          dispatch(deleteSelectedElements());
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
         if (selectedElsForKeys.length > 0) {
@@ -346,6 +463,24 @@ export default function EditorPage() {
         e.preventDefault();
         dispatch(reorderElements({ direction: 'backward' }));
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedElsForKeys.length > 0) {
+        if (
+          editingPointsId &&
+          pointSelection.elementId === editingPointsId &&
+          pointSelection.nodeIds.length > 0
+        ) {
+          const targetEl = activePageForKeys?.elements?.find((el) => el.id === editingPointsId);
+          if (targetEl && !targetEl.locked && targetEl.customPath) {
+            const nextPath = deleteNodesFromPath(targetEl.customPath, pointSelection.nodeIds);
+            if (nextPath) {
+              e.preventDefault();
+              dispatch(captureUndoSnapshot());
+              const refitted = refitCustomShapeBounds(targetEl, nextPath);
+              dispatch(updateElement({ id: targetEl.id, patch: refitted, recordHistory: false }));
+              setPointSelection({ elementId: targetEl.id, nodeIds: [], segIdx: null });
+              return;
+            }
+          }
+        }
         const hasUnlocked = selectedElsForKeys.some((el) => !el.locked);
         if (hasUnlocked) {
           e.preventDefault();
@@ -358,6 +493,26 @@ export default function EditorPage() {
         const movable = selectedElsForKeys.filter((el) => !el.locked);
         if (movable.length === 0) return;
         e.preventDefault();
+        if (e.ctrlKey || e.metaKey) {
+          // Precision Keyboard Resize
+          const step = e.shiftKey ? 10 : 2;
+          const dw = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+          const dh = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+          dispatch(
+            moveElements({
+              moves: movable.map((el) => ({
+                id: el.id,
+                w: Math.max(12, Math.round(el.w + dw)),
+                h: Math.max(
+                  el.type === 'divider' || el.shapeKind === 'line' ? 2 : 12,
+                  Math.round(el.h + dh)
+                ),
+              })),
+              recordHistory: true,
+            })
+          );
+          return;
+        }
         const step = e.shiftKey ? 10 : 1;
         const dx = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
         const dy = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
@@ -370,9 +525,19 @@ export default function EditorPage() {
       }
     };
 
+    const onKeyUp = (e) => {
+      if (e.code === 'Space') {
+        setSpacePressed(false);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dispatch, selectedElsForKeys]);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [dispatch, selectedElsForKeys, penDraft, editingPointsId, pointSelection, activePageForKeys]);
 
   if (loading) {
     return (
@@ -574,9 +739,259 @@ export default function EditorPage() {
     dispatch(moveElements({ moves, recordHistory: true }));
   };
 
+  const startViewportPan = (e) => {
+    const vp = canvasViewportRef.current;
+    if (!vp) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origLeft = vp.scrollLeft;
+    const origTop = vp.scrollTop;
+
+    const onMove = (mv) => {
+      vp.scrollLeft = origLeft - (mv.clientX - startX);
+      vp.scrollTop = origTop - (mv.clientY - startY);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleFitToScreen = () => {
+    const vp = canvasViewportRef.current;
+    if (!vp) {
+      dispatch(setZoom(0.85));
+      return;
+    }
+    const availW = Math.max(240, vp.clientWidth - 96);
+    const availH = Math.max(240, vp.clientHeight - 96);
+    const fit = Math.min(availW / pageDims.w, availH / pageDims.h);
+    dispatch(setZoom(Math.round(Math.max(0.4, Math.min(1.5, fit)) * 100) / 100));
+  };
+
+  const handleDropImageOnShape = async (elementId, { file, assetUrl }) => {
+    let resolvedSrc = assetUrl || '';
+    if (!resolvedSrc && file) {
+      try {
+        const uploaded = await dispatch(uploadAsset({ file, category: 'photo' })).unwrap();
+        resolvedSrc = uploaded.dataUrl || uploaded.url;
+      } catch (err) {
+        setToastMsg(err?.message || 'Failed to upload dropped image.');
+        return;
+      }
+    }
+    if (!resolvedSrc) return;
+    dispatch(
+      updateElement({
+        id: elementId,
+        patch: {
+          style: {
+            fillType: 'image',
+            imageFill: {
+              src: resolvedSrc,
+              fit: 'cover',
+              zoom: 1,
+              offsetX: 0,
+              offsetY: 0,
+              opacity: 1,
+              blur: 0,
+              brightness: 1,
+              overlayType: 'none',
+              overlayColor: '#0F172A',
+              overlayOpacity: 0.35,
+            },
+          },
+        },
+        recordHistory: true,
+      })
+    );
+    setToastMsg('Applied image fill to shape.');
+  };
+
+  const handleRequestReshapeElement = (elementId) => {
+    const target = activePage?.elements?.find((item) => item.id === elementId);
+    if (!target || target.locked || target.type !== 'shape') return;
+    if (target.shapeKind === 'custom' && target.customPath) {
+      dispatch(setSelectedElementId(target.id));
+      setEditingPointsId(target.id);
+      setPointToolMode('edit');
+      setPointSelection({ elementId: target.id, nodeIds: [], segIdx: null });
+      return;
+    }
+    const converted = convertElementToCustomShape(target);
+    if (!converted) {
+      setToastMsg('This decorative pattern shape cannot be converted to anchor points.');
+      return;
+    }
+    dispatch(updateElement({ id: target.id, patch: converted, recordHistory: true }));
+    dispatch(setSelectedElementId(target.id));
+    setEditingPointsId(target.id);
+    setPointToolMode('edit');
+    setPointSelection({ elementId: target.id, nodeIds: [], segIdx: null });
+  };
+
+  const finishPenShape = (closed = true, overrideNodes = null) => {
+    const nodesToUse = overrideNodes || penDraft?.nodes || [];
+    if (nodesToUse.length >= 2) {
+      const created = createCustomShapeElement(
+        nodesToUse,
+        Boolean(closed && nodesToUse.length >= 3),
+        (activePage?.elements?.length || 1) + 4
+      );
+      if (created) {
+        dispatch(addElement(created));
+      }
+    }
+    setPenDraft(null);
+    setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
+  };
+
+  const handleCanvasPointerMove = (e) => {
+    if (!canvasSheetRef.current) return;
+    const rect = canvasSheetRef.current.getBoundingClientRect();
+    const rawX = (e.clientX - rect.left) / zoom;
+    const rawY = (e.clientY - rect.top) / zoom;
+    setCursorCanvasPos({ x: Math.round(rawX), y: Math.round(rawY) });
+
+    if (activeTool.mode !== 'custom-shape' || !penDraft) return;
+    const snapVal = (v) => (snapEnabled ? Math.round(v / gridSnap) * gridSnap : Math.round(v));
+    const hx = snapVal(rawX);
+    const hy = snapVal(rawY);
+    setPenDraft((prev) => (prev ? { ...prev, hoverPt: { x: hx, y: hy } } : prev));
+  };
+
   const handleCanvasPointerDown = (e) => {
     setShowAllShapesMenu(false);
+    setContextMenu(null);
     if (!canvasSheetRef.current) return;
+
+    if (e.button === 1 || activeTool.mode === 'hand' || spacePressed) {
+      startViewportPan(e);
+      return;
+    }
+
+    if (e.button === 2) return;
+
+    if (activeTool.mode === 'freehand') {
+      e.stopPropagation();
+      e.preventDefault();
+      const rect = canvasSheetRef.current.getBoundingClientRect();
+      const startPt = {
+        x: Math.round((e.clientX - rect.left) / zoom),
+        y: Math.round((e.clientY - rect.top) / zoom),
+      };
+      const pts = [startPt];
+      setFreehandPoints([...pts]);
+
+      const onMove = (mv) => {
+        const pt = {
+          x: Math.round((mv.clientX - rect.left) / zoom),
+          y: Math.round((mv.clientY - rect.top) / zoom),
+        };
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 3) {
+          pts.push(pt);
+          setFreehandPoints([...pts]);
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        setFreehandPoints(null);
+        const result = simplifyAndSmoothFreehandPoints(pts, 18);
+        if (result && result.nodes.length >= 2) {
+          const created = createCustomShapeElement(
+            result.nodes,
+            result.closed,
+            (activePage?.elements?.length || 1) + 4
+          );
+          if (created) {
+            dispatch(addElement(created));
+          }
+        }
+        setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      return;
+    }
+
+    if (activeTool.mode === 'custom-shape') {
+      e.stopPropagation();
+      e.preventDefault();
+      const rect = canvasSheetRef.current.getBoundingClientRect();
+      const snapVal = (v) => (snapEnabled ? Math.round(v / gridSnap) * gridSnap : Math.round(v));
+      const clickX = snapVal((e.clientX - rect.left) / zoom);
+      const clickY = snapVal((e.clientY - rect.top) / zoom);
+      const existingNodes = penDraft?.nodes || [];
+
+      if (existingNodes.length >= 3) {
+        const first = existingNodes[0];
+        const dist = Math.hypot(clickX - first.x, clickY - first.y);
+        if (dist <= 11 / Math.max(0.5, zoom)) {
+          finishPenShape(true, existingNodes);
+          return;
+        }
+      }
+
+      if (e.detail >= 2 && existingNodes.length >= 2) {
+        finishPenShape(false, existingNodes);
+        return;
+      }
+
+      const newNodeId = `pen-${Date.now().toString(36)}-${existingNodes.length + 1}`;
+      const newNode = { id: newNodeId, x: clickX, y: clickY, type: 'corner' };
+      const initialNodes = [...existingNodes, newNode];
+      setPenDraft({ nodes: initialNodes, hoverPt: { x: clickX, y: clickY } });
+
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      let draggedCurve = false;
+
+      const handleMove = (mv) => {
+        const distPx = Math.hypot(mv.clientX - startClientX, mv.clientY - startClientY);
+        if (!draggedCurve && distPx > 4) {
+          draggedCurve = true;
+        }
+        if (!draggedCurve) return;
+        const curX = Math.round((mv.clientX - rect.left) / zoom);
+        const curY = Math.round((mv.clientY - rect.top) / zoom);
+        setPenDraft((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            hoverPt: { x: curX, y: curY },
+            nodes: prev.nodes.map((n) =>
+              n.id === newNodeId
+                ? {
+                    ...n,
+                    type: 'smooth',
+                    outX: curX,
+                    outY: curY,
+                    inX: Math.round(n.x * 2 - curX),
+                    inY: Math.round(n.y * 2 - curY),
+                  }
+                : n
+            ),
+          };
+        });
+      };
+
+      const handleUp = () => {
+        window.removeEventListener('pointermove', handleMove);
+        window.removeEventListener('pointerup', handleUp);
+      };
+
+      window.addEventListener('pointermove', handleMove);
+      window.addEventListener('pointerup', handleUp);
+      return;
+    }
 
     if (activeTool.mode === 'select') {
       e.stopPropagation();
@@ -833,14 +1248,30 @@ export default function EditorPage() {
             >
               <ZoomOut size={13} />
             </button>
-            <button
-              type="button"
-              onClick={() => dispatch(setZoom(1))}
-              className="btn btn-sm border-0 bg-transparent text-xs font-mono-tabular px-1"
-              title="Reset Zoom to 100%"
+            <select
+              aria-label="Zoom Level"
+              value={String(Math.round(zoom * 100))}
+              onChange={(e) => {
+                if (e.target.value === 'fit') {
+                  handleFitToScreen();
+                } else {
+                  dispatch(setZoom(Number(e.target.value) / 100));
+                }
+              }}
+              className="border-0 bg-transparent text-xs font-mono-tabular px-1 focus:outline-none cursor-pointer"
+              title="Zoom preset or Fit to screen"
             >
-              {Math.round(zoom * 100)}%
-            </button>
+              <option value="fit">Fit</option>
+              {![50, 75, 85, 100, 125, 150].includes(Math.round(zoom * 100)) && (
+                <option value={String(Math.round(zoom * 100))}>{Math.round(zoom * 100)}%</option>
+              )}
+              <option value="50">50%</option>
+              <option value="75">75%</option>
+              <option value="85">85%</option>
+              <option value="100">100%</option>
+              <option value="125">125%</option>
+              <option value="150">150%</option>
+            </select>
             <button
               type="button"
               onClick={() => dispatch(setZoom(zoom + 0.1))}
@@ -944,7 +1375,7 @@ export default function EditorPage() {
             type="button"
             onClick={() => setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false })}
             title="Move / Select Tool (V)"
-            className={`btn btn-sm d-flex align-items-center gap-1 px-2.5 py-1 text-xs ${
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
               activeTool.mode === 'select' ? 'text-white' : 'btn-outline-secondary bg-white'
             }`}
             style={activeTool.mode === 'select' ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' } : undefined}
@@ -955,15 +1386,68 @@ export default function EditorPage() {
 
           <button
             type="button"
+            onClick={() => setActiveTool({ mode: 'hand', shapeMeta: null, isHeading: false })}
+            title="Hand / Pan Tool (H) · Or hold Space + Drag"
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
+              activeTool.mode === 'hand' ? 'text-white' : 'btn-outline-secondary bg-white'
+            }`}
+            style={activeTool.mode === 'hand' ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' } : undefined}
+          >
+            <Hand size={13} />
+            <span className="hidden xl:inline">Pan</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTool({ mode: 'text', shapeMeta: null, isHeading: false })}
             title="Draw Text Box on Canvas (T)"
-            className={`btn btn-sm d-flex align-items-center gap-1 px-2.5 py-1 text-xs ${
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
               activeTool.mode === 'text' ? 'text-white' : 'btn-outline-secondary bg-white'
             }`}
             style={activeTool.mode === 'text' ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' } : undefined}
           >
             <Type size={13} />
             <span>Text</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setPenDraft(null);
+              setActiveTool({ mode: 'custom-shape', shapeMeta: null, isHeading: false });
+            }}
+            title="Pen / Custom Shape Tool (P) · Click for straight segments, Drag for curves"
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
+              activeTool.mode === 'custom-shape' ? 'text-white' : 'btn-outline-secondary bg-white'
+            }`}
+            style={
+              activeTool.mode === 'custom-shape'
+                ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }
+                : undefined
+            }
+          >
+            <PenTool size={13} />
+            <span>Pen</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setPenDraft(null);
+              setActiveTool({ mode: 'freehand', shapeMeta: null, isHeading: false });
+            }}
+            title="Freehand Draw Tool (F) · Sketch smooth organic paths"
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
+              activeTool.mode === 'freehand' ? 'text-white' : 'btn-outline-secondary bg-white'
+            }`}
+            style={
+              activeTool.mode === 'freehand'
+                ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }
+                : undefined
+            }
+          >
+            <Pencil size={13} />
+            <span className="hidden lg:inline">Draw</span>
           </button>
 
           <div className="vr mx-1 text-slate-300" />
@@ -1037,11 +1521,54 @@ export default function EditorPage() {
 
         <div className="flex items-center gap-1.5 flex-wrap">
           {activeTool.mode !== 'select' && (
-            <span className="text-xs font-medium text-[#5B3B8C] bg-[#F3EFFA] px-2.5 py-1 rounded">
-              {activeTool.mode === 'text'
-                ? 'Drag on page to place Text Box (Esc to cancel)'
-                : `Drag on page to draw ${activeTool.shapeMeta?.label} · Hold Shift for 1:1 · Esc to cancel`}
-            </span>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[#5B3B8C] bg-[#F3EFFA] px-2.5 py-1 rounded">
+              <span>
+                {activeTool.mode === 'hand'
+                  ? 'Drag canvas to pan · Press V for Select tool'
+                  : activeTool.mode === 'freehand'
+                  ? 'Click & drag anywhere to sketch smooth path · Esc to cancel'
+                  : activeTool.mode === 'text'
+                  ? 'Drag on page to place Text Box (Esc to cancel)'
+                  : activeTool.mode === 'custom-shape'
+                  ? penDraft?.nodes?.length
+                    ? `${penDraft.nodes.length} pts · Click first point to close · Drag for curve · Double-click / Enter to finish`
+                    : 'Click to place points · Drag for curves · Esc to cancel'
+                  : `Drag on page to draw ${activeTool.shapeMeta?.label} · Hold Shift for 1:1 · Esc to cancel`}
+              </span>
+              {activeTool.mode === 'custom-shape' && (
+                <>
+                  {penDraft?.nodes?.length >= 3 && (
+                    <button
+                      type="button"
+                      onClick={() => finishPenShape(true)}
+                      className="btn btn-sm py-0 px-1.5 text-[10px] text-white"
+                      style={{ backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }}
+                    >
+                      Close Shape
+                    </button>
+                  )}
+                  {penDraft?.nodes?.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => finishPenShape(false)}
+                      className="btn btn-sm btn-outline-primary py-0 px-1.5 text-[10px] bg-white"
+                    >
+                      Finish Open
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPenDraft(null);
+                      setActiveTool({ mode: 'select', shapeMeta: null, isHeading: false });
+                    }}
+                    className="btn btn-sm btn-outline-secondary py-0 px-1.5 text-[10px] bg-white"
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+            </div>
           )}
 
           {selectedElements.length >= 2 && (
@@ -1119,6 +1646,18 @@ export default function EditorPage() {
 
           <button
             type="button"
+            onClick={() => setShowRulers((v) => !v)}
+            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
+              showRulers ? 'btn-dark' : 'btn-outline-secondary bg-white'
+            }`}
+            title="Toggle Canvas Rulers & Guides"
+          >
+            <Ruler size={13} />
+            <span className="hidden xl:inline">Rulers</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSnapEnabled((v) => !v)}
             className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
               snapEnabled ? 'btn-dark' : 'btn-outline-secondary bg-white'
@@ -1129,17 +1668,41 @@ export default function EditorPage() {
             <span>Snap</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowGrid((v) => !v)}
-            className={`btn btn-sm d-flex align-items-center gap-1 px-2 py-1 text-xs ${
-              showGrid ? 'btn-dark' : 'btn-outline-secondary bg-white'
-            }`}
-            title="Toggle Page Alignment Grid"
-          >
-            <Grid3X3 size={13} />
-            <span>Grid</span>
-          </button>
+          <div className="d-inline-flex align-items-center border rounded bg-white">
+            <button
+              type="button"
+              onClick={() => setShowGrid((v) => !v)}
+              className={`btn btn-sm border-0 d-flex align-items-center gap-1 px-2 py-1 text-xs ${
+                showGrid ? 'btn-dark' : 'bg-white text-slate-700'
+              }`}
+              title="Toggle Page Alignment Grid"
+            >
+              <Grid3X3 size={13} />
+              <span>Grid</span>
+            </button>
+            <select
+              aria-label="Grid Snap Size"
+              title="Grid Snap Step (px)"
+              value={gridSnap}
+              onChange={(e) =>
+                dispatch(
+                  updateDocumentMeta({
+                    layoutStructure: {
+                      ...(doc.layoutStructure || {}),
+                      gridSnapPx: Number(e.target.value) || 4,
+                    },
+                  })
+                )
+              }
+              className="border-0 border-l border-slate-200 bg-transparent text-[11px] font-mono-tabular px-1 py-1 focus:outline-none cursor-pointer"
+            >
+              {[4, 8, 12, 16, 20].map((px) => (
+                <option key={px} value={px}>
+                  {px}px
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1171,20 +1734,20 @@ export default function EditorPage() {
 
       {/* Main 3-Column Editor Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left Insert, Shapes Library & Layers Rail */}
+        {/* Left Studio Rail: Pages + Insert / Assets / Layers Tabs */}
         <aside
-          className="editor-sidebar bg-white border-r border-slate-200 flex flex-col overflow-y-auto shrink-0"
+          className="editor-sidebar bg-white border-r border-slate-200 flex flex-col overflow-hidden shrink-0"
           style={{ width: `${leftSidebarWidth}px` }}
         >
-          {/* Pages */}
-          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
+          {/* Compact Document Pages Switcher */}
+          <div className="p-2 border-b border-slate-200 space-y-1 shrink-0 bg-slate-50/60">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-700">Document Pages ({pages.length})</span>
+              <span className="text-[11px] font-bold text-slate-700">Pages ({pages.length})</span>
               <div className="flex gap-1">
                 <button
                   type="button"
                   onClick={() => dispatch(addPage({ language: 'hi' }))}
-                  className="btn btn-sm btn-outline-secondary px-1.5 py-0.5 text-[11px]"
+                  className="btn btn-sm btn-outline-secondary px-1.5 py-0 text-[10px]"
                   title="Add Hindi Page"
                 >
                   + HI
@@ -1192,7 +1755,7 @@ export default function EditorPage() {
                 <button
                   type="button"
                   onClick={() => dispatch(addPage({ language: 'en' }))}
-                  className="btn btn-sm btn-outline-secondary px-1.5 py-0.5 text-[11px]"
+                  className="btn btn-sm btn-outline-secondary px-1.5 py-0 text-[10px]"
                   title="Add English Page"
                 >
                   + EN
@@ -1200,11 +1763,11 @@ export default function EditorPage() {
               </div>
             </div>
 
-            <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
+            <div className="space-y-0.5 max-h-24 overflow-y-auto pr-0.5">
               {pages.map((p, idx) => (
                 <div
                   key={p.id || idx}
-                  className={`flex items-center justify-between px-2.5 py-1.5 rounded text-xs cursor-pointer ${
+                  className={`flex items-center justify-between px-2 py-1 rounded text-[11px] cursor-pointer ${
                     idx === activePageIndex
                       ? 'bg-[#F3EFFA] text-[#5B3B8C] font-semibold'
                       : 'hover:bg-slate-100 text-slate-700'
@@ -1224,7 +1787,7 @@ export default function EditorPage() {
                       className="bg-transparent border-0 p-0.5 text-slate-400 hover:text-[#5B3B8C]"
                       title="Duplicate page"
                     >
-                      <Copy size={11} />
+                      <Copy size={10} />
                     </button>
                     {pages.length > 1 && (
                       <button
@@ -1236,7 +1799,7 @@ export default function EditorPage() {
                         className="bg-transparent border-0 p-0.5 text-slate-400 hover:text-red-600"
                         title="Delete page"
                       >
-                        <Trash2 size={12} />
+                        <Trash2 size={11} />
                       </button>
                     )}
                   </div>
@@ -1245,477 +1808,310 @@ export default function EditorPage() {
             </div>
           </div>
 
-          {/* Content Blocks */}
-          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
-            <div className="text-xs font-bold text-slate-700">Insert Blocks</div>
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => insertTextBox(true)}
-                className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
-              >
-                <Heading1 size={13} />
-                <span>Heading</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => insertTextBox(false)}
-                className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
-              >
-                <Type size={13} />
-                <span>Text Box</span>
-              </button>
-              <button
-                type="button"
-                onClick={insertTable}
-                className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
-              >
-                <TableIcon size={13} />
-                <span>Table</span>
-              </button>
-              <button
-                type="button"
-                onClick={insertStatCards}
-                className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
-              >
-                <BarChart3 size={13} />
-                <span>Stat Cards</span>
-              </button>
-            </div>
+          {/* Studio Left-Rail Tabs */}
+          <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 shrink-0">
+            {[
+              { id: 'insert', label: 'Insert', Icon: Shapes },
+              { id: 'assets', label: 'Assets', Icon: FolderOpen },
+              { id: 'layers', label: `Layers`, count: activePage?.elements?.length || 0, Icon: Layers },
+            ].map(({ id: tabId, label, count, Icon }) => {
+              const active = leftTab === tabId;
+              return (
+                <button
+                  key={tabId}
+                  type="button"
+                  onClick={() => setLeftTab(tabId)}
+                  className={`py-2 px-1 text-[11px] font-semibold border-0 flex items-center justify-center gap-1 transition-colors ${
+                    active
+                      ? 'bg-white text-[#5B3B8C] border-b-2 border-[#5B3B8C]'
+                      : 'bg-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                  style={active ? { borderBottom: '2px solid #5B3B8C' } : undefined}
+                >
+                  <Icon size={12} />
+                  <span>{label}</span>
+                  {count !== undefined && (
+                    <span className="text-[10px] font-mono-tabular opacity-75">({count})</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
-          {/* Complete Shapes & Newsletter Graphics Palette */}
-          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-700">
-                Shapes &amp; Graphics ({ALL_SHAPE_ITEMS.length})
-              </span>
-              <span className="text-[10px] text-slate-400">Click to insert</span>
+          {/* Active Tab Content */}
+          {leftTab === 'insert' && (
+            <div className="flex-1 overflow-y-auto min-h-0">
+              <div className="p-2.5 border-b border-slate-200 space-y-1.5">
+                <div className="text-xs font-bold text-slate-700">Insert Blocks</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => insertTextBox(true)}
+                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
+                  >
+                    <Heading1 size={13} />
+                    <span>Heading</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => insertTextBox(false)}
+                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
+                  >
+                    <Type size={13} />
+                    <span>Text Box</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={insertTable}
+                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
+                  >
+                    <TableIcon size={13} />
+                    <span>Table</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={insertStatCards}
+                    className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1.5 text-xs justify-content-start"
+                  >
+                    <BarChart3 size={13} />
+                    <span>Stat Cards</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-2.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700">
+                    Shapes ({ALL_SHAPE_ITEMS.length})
+                  </span>
+                  <span className="text-[10px] text-slate-400">Click to insert</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPenDraft(null);
+                      setActiveTool({ mode: 'custom-shape', shapeMeta: null, isHeading: false });
+                    }}
+                    className={`btn btn-sm d-flex align-items-center justify-content-center gap-1 py-1 text-[11px] ${
+                      activeTool.mode === 'custom-shape' ? 'text-white' : 'btn-outline-primary bg-[#F8F5FC]'
+                    }`}
+                    style={
+                      activeTool.mode === 'custom-shape'
+                        ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }
+                        : undefined
+                    }
+                  >
+                    <PenTool size={11} />
+                    <span>Pen (P)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPenDraft(null);
+                      setActiveTool({ mode: 'freehand', shapeMeta: null, isHeading: false });
+                    }}
+                    className={`btn btn-sm d-flex align-items-center justify-content-center gap-1 py-1 text-[11px] ${
+                      activeTool.mode === 'freehand' ? 'text-white' : 'btn-outline-primary bg-[#F8F5FC]'
+                    }`}
+                    style={
+                      activeTool.mode === 'freehand'
+                        ? { backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }
+                        : undefined
+                    }
+                  >
+                    <Pencil size={11} />
+                    <span>Draw (F)</span>
+                  </button>
+                </div>
+                <div className="relative">
+                  <Search
+                    size={11}
+                    className="position-absolute text-slate-400"
+                    style={{ left: '8px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
+                  />
+                  <input
+                    type="text"
+                    value={shapeSearch}
+                    onChange={(e) => setShapeSearch(e.target.value)}
+                    placeholder="Filter shapes & graphics..."
+                    className="form-control form-control-sm text-[11px]"
+                    style={{ paddingLeft: '24px' }}
+                  />
+                </div>
+                <div className="space-y-2.5">
+                  {filteredShapeCategories.length === 0 ? (
+                    <div className="text-[11px] text-slate-400 text-center py-3">No matching shapes</div>
+                  ) : (
+                    filteredShapeCategories.map((cat) => (
+                      <div key={cat.id}>
+                        <div className="text-[10px] font-semibold text-slate-500 mb-1">{cat.label}</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {cat.items.map((item) => (
+                            <button
+                              key={item.kind}
+                              type="button"
+                              onClick={() => insertShapeImmediate(item)}
+                              title={`Insert ${item.label}`}
+                              className="btn btn-sm btn-outline-secondary d-flex flex-column align-items-center justify-content-center gap-1 py-1.5 px-1 text-[10px] bg-slate-50 hover:bg-[#F3EFFA] hover:border-[#5B3B8C]"
+                            >
+                              <ShapeToolIcon kind={item.kind} />
+                              <span className="truncate w-100 text-center">{item.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             </div>
-            <div className="relative">
-              <Search
-                size={11}
-                className="position-absolute text-slate-400"
-                style={{ left: '8px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
-              />
-              <input
-                type="text"
-                value={shapeSearch}
-                onChange={(e) => setShapeSearch(e.target.value)}
-                placeholder="Filter shapes & graphics..."
-                className="form-control form-control-sm text-[11px]"
-                style={{ paddingLeft: '24px' }}
-              />
-            </div>
-            <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-              {filteredShapeCategories.length === 0 ? (
-                <div className="text-[11px] text-slate-400 text-center py-3">No matching shapes</div>
-              ) : (
-                filteredShapeCategories.map((cat) => (
-                  <div key={cat.id}>
-                    <div className="text-[10px] font-semibold text-slate-500 mb-1">{cat.label}</div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {cat.items.map((item) => (
+          )}
+
+          {leftTab === 'assets' && (
+            <div className="flex-1 overflow-y-auto min-h-0 p-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700">
+                  Assets ({imageAssets.length + BUILTIN_EMBLEMS.length})
+                </span>
+                <label className="text-[11px] text-[#5B3B8C] font-semibold cursor-pointer d-inline-flex align-items-center gap-0.5 mb-0">
+                  <Upload size={11} />
+                  <span>Upload</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    className="d-none"
+                    onChange={handleQuickUploadToCanvas}
+                  />
+                </label>
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Click to insert, or drag an uploaded image directly onto any shape to fill it.
+              </div>
+              <div className="relative">
+                <Search
+                  size={11}
+                  className="position-absolute text-slate-400"
+                  style={{ left: '8px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
+                />
+                <input
+                  type="text"
+                  value={assetSearch}
+                  onChange={(e) => setAssetSearch(e.target.value)}
+                  placeholder="Filter logos, seals, assets..."
+                  className="form-control form-control-sm text-[11px]"
+                  style={{ paddingLeft: '24px' }}
+                />
+              </div>
+              <div className="space-y-2.5">
+                {filteredImageAssets.length > 0 && (
+                  <div>
+                    <div className="text-[10px] font-semibold text-slate-500 mb-1">
+                      Uploaded Assets ({filteredImageAssets.length})
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {filteredImageAssets.map((a) => {
+                        const dragSrc = a.dataUrl || a.url;
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData('application/x-patrika-asset-url', dragSrc);
+                              e.dataTransfer.effectAllowed = 'copy';
+                            }}
+                            onClick={() => insertImageAsset(dragSrc, a.originalName)}
+                            className="p-1 bg-slate-50 border border-slate-200 rounded hover:border-[#5B3B8C] hover:bg-[#F3EFFA] flex flex-col items-center justify-between h-16 cursor-grab"
+                            title={`Click to insert or drag onto shape · ${a.originalName}`}
+                          >
+                            <div className="flex-1 w-full flex items-center justify-center overflow-hidden">
+                              <img
+                                src={a.dataUrl || resolveAssetUrl(a.url)}
+                                alt={a.originalName}
+                                className="max-h-full max-w-full object-contain pointer-events-none"
+                              />
+                            </div>
+                            <span className="text-[9px] text-slate-500 truncate w-full text-center leading-tight">
+                              {a.originalName}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {filteredEmblems.length > 0 && (
+                  <div>
+                    <div className="text-[10px] font-semibold text-slate-500 mb-1">
+                      Built-in Logos &amp; Emblems ({filteredEmblems.length})
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {filteredEmblems.map((em) => (
                         <button
-                          key={item.kind}
+                          key={em.src}
                           type="button"
-                          onClick={() => insertShapeImmediate(item)}
-                          title={`Insert ${item.label}`}
-                          className="btn btn-sm btn-outline-secondary d-flex flex-column align-items-center justify-content-center gap-1 py-1.5 px-1 text-[10px] bg-slate-50 hover:bg-[#F3EFFA] hover:border-[#5B3B8C]"
+                          onClick={() =>
+                            insertImageAsset(em.src, em.label, {
+                              semanticRole: 'logo',
+                              w: em.w,
+                              h: em.h,
+                            })
+                          }
+                          className="p-1 bg-slate-50 border border-slate-200 rounded hover:border-[#5B3B8C] hover:bg-[#F3EFFA] flex flex-col items-center justify-between h-16"
+                          title={`Insert ${em.label}`}
                         >
-                          <ShapeToolIcon kind={item.kind} />
-                          <span className="truncate w-100 text-center">{item.label}</span>
+                          <div
+                            className={`flex-1 w-full rounded flex items-center justify-center p-1 overflow-hidden ${
+                              em.darkBg ? 'bg-slate-800' : 'bg-white'
+                            }`}
+                          >
+                            <BrandVector kind={em.src} />
+                          </div>
+                          <span className="text-[9px] text-slate-500 truncate w-full text-center leading-tight">
+                            {em.label}
+                          </span>
                         </button>
                       ))}
                     </div>
                   </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          {/* Assets & Signatures Quick Insert */}
-          <div className="p-2.5 border-b border-slate-200 space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-700">
-                Logos, Seals &amp; Assets ({imageAssets.length + BUILTIN_EMBLEMS.length})
-              </span>
-              <label className="text-[11px] text-[#5B3B8C] font-semibold cursor-pointer d-inline-flex align-items-center gap-0.5 mb-0">
-                <Upload size={11} />
-                <span>Upload</span>
-                <input
-                  type="file"
-                  multiple
-                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                  className="d-none"
-                  onChange={handleQuickUploadToCanvas}
-                />
-              </label>
-            </div>
-            <div className="relative">
-              <Search
-                size={11}
-                className="position-absolute text-slate-400"
-                style={{ left: '8px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
-              />
-              <input
-                type="text"
-                value={assetSearch}
-                onChange={(e) => setAssetSearch(e.target.value)}
-                placeholder="Filter logos, seals, assets..."
-                className="form-control form-control-sm text-[11px]"
-                style={{ paddingLeft: '24px' }}
-              />
-            </div>
-            <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-              {filteredImageAssets.length > 0 && (
-                <div>
-                  <div className="text-[10px] font-semibold text-slate-500 mb-1">
-                    Uploaded Assets ({filteredImageAssets.length})
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {filteredImageAssets.map((a) => (
-                      <button
-                        key={a.id}
-                        type="button"
-                        onClick={() => insertImageAsset(a.dataUrl || a.url, a.originalName)}
-                        className="p-1 bg-slate-50 border border-slate-200 rounded hover:border-[#5B3B8C] hover:bg-[#F3EFFA] flex flex-col items-center justify-between h-16"
-                        title={`Insert ${a.originalName}`}
-                      >
-                        <div className="flex-1 w-full flex items-center justify-center overflow-hidden">
-                          <img
-                            src={a.dataUrl || resolveAssetUrl(a.url)}
-                            alt={a.originalName}
-                            className="max-h-full max-w-full object-contain"
-                          />
-                        </div>
-                        <span className="text-[9px] text-slate-500 truncate w-full text-center leading-tight">
-                          {a.originalName}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {filteredEmblems.length > 0 && (
-                <div>
-                  <div className="text-[10px] font-semibold text-slate-500 mb-1">
-                    Built-in Logos &amp; Emblems ({filteredEmblems.length})
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {filteredEmblems.map((em) => (
-                      <button
-                        key={em.src}
-                        type="button"
-                        onClick={() =>
-                          insertImageAsset(em.src, em.label, {
-                            semanticRole: 'logo',
-                            w: em.w,
-                            h: em.h,
-                          })
-                        }
-                        className="p-1 bg-slate-50 border border-slate-200 rounded hover:border-[#5B3B8C] hover:bg-[#F3EFFA] flex flex-col items-center justify-between h-16"
-                        title={`Insert ${em.label}`}
-                      >
-                        <div
-                          className={`flex-1 w-full rounded flex items-center justify-center p-1 overflow-hidden ${
-                            em.darkBg ? 'bg-slate-800' : 'bg-white'
-                          }`}
-                        >
-                          <BrandVector kind={em.src} />
-                        </div>
-                        <span className="text-[9px] text-slate-500 truncate w-full text-center leading-tight">
-                          {em.label}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {filteredImageAssets.length === 0 && filteredEmblems.length === 0 && (
-                <div className="text-[11px] text-slate-400 text-center py-3">
-                  No matching logos or assets
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Interactive Layers Panel (with Group Folders) */}
-          <div className="p-2.5 space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-700">
-                Layers ({activePage?.elements?.length || 0})
-              </span>
-              {selectedElements.length >= 2 &&
-                !selectedElements.every(
-                  (el) => el.groupId && el.groupId === selectedElements[0]?.groupId
-                ) && (
-                  <button
-                    type="button"
-                    onClick={() => dispatch(groupSelectedElements())}
-                    className="btn btn-sm py-0 px-1.5 text-[10px] text-white"
-                    style={{ backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }}
-                    title="Group selected layers (Ctrl+G)"
-                  >
-                    Group
-                  </button>
                 )}
+
+                {filteredImageAssets.length === 0 && filteredEmblems.length === 0 && (
+                  <div className="text-[11px] text-slate-400 text-center py-3">
+                    No matching logos or assets
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="space-y-1 max-h-60 overflow-y-auto pr-0.5">
-              {(() => {
-                const sorted = [...(activePage?.elements || [])].sort(
-                  (a, b) => (b.zIndex || 1) - (a.zIndex || 1)
-                );
-                const seenGroups = new Set();
-                const entries = [];
-                for (const el of sorted) {
-                  if (el.groupId) {
-                    if (seenGroups.has(el.groupId)) continue;
-                    seenGroups.add(el.groupId);
-                    entries.push({
-                      kind: 'group',
-                      groupId: el.groupId,
-                      groupName: el.groupName || 'Group',
-                      members: sorted.filter((m) => m.groupId === el.groupId),
-                    });
-                  } else {
-                    entries.push({ kind: 'single', el });
-                  }
+          )}
+
+          {leftTab === 'layers' && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              <LayersPanel
+                elements={activePage?.elements || []}
+                groupsMap={activePage?.groups || {}}
+                selectedIds={effectiveSelectedIds}
+                onSelectElementOrGroup={(payload) => dispatch(selectElementOrGroup(payload))}
+                onSelectIds={(ids) => dispatch(setSelectedElementIds(ids))}
+                onToggleGroupCollapsed={(gid) => dispatch(toggleGroupCollapsed(gid))}
+                onRenameGroup={(groupId, name) => dispatch(renameGroup({ groupId, name }))}
+                onRenameElement={(elId, name) => dispatch(renameElementLayer({ id: elId, name }))}
+                onUpdateElement={(elId, patch) =>
+                  dispatch(updateElement({ id: elId, patch, recordHistory: true }))
                 }
-
-                return entries.map((entry) => {
-                  if (entry.kind === 'group') {
-                    const { groupId, groupName, members } = entry;
-                    const isCollapsed = Boolean(collapsedGroups[groupId]);
-                    const allGroupSelected =
-                      members.length > 0 && members.every((m) => effectiveSelectedIdSet.has(m.id));
-                    const allHidden = members.every((m) => m.hidden);
-                    const allLocked = members.every((m) => m.locked);
-                    const memberIds = members.map((m) => m.id);
-
-                    return (
-                      <div key={groupId} className="rounded border border-slate-200 bg-slate-50/70">
-                        <div
-                          className={`flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] cursor-pointer ${
-                            allGroupSelected
-                              ? 'bg-[#5B3B8C] text-white'
-                              : 'text-slate-800 hover:bg-slate-100 font-semibold'
-                          }`}
-                          onClick={(e) =>
-                            dispatch(
-                              selectElementOrGroup({
-                                id: members[0].id,
-                                additive: e.shiftKey,
-                              })
-                            )
-                          }
-                        >
-                          <div className="flex items-center gap-1 min-w-0">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setCollapsedGroups((prev) => ({
-                                  ...prev,
-                                  [groupId]: !prev[groupId],
-                                }));
-                              }}
-                              className={`bg-transparent border-0 p-0 ${
-                                allGroupSelected ? 'text-white' : 'text-slate-500'
-                              }`}
-                            >
-                              {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                            </button>
-                            <Layers size={11} className="shrink-0" />
-                            <span className={`truncate ${allHidden ? 'opacity-50 line-through' : ''}`}>
-                              {groupName} ({members.length})
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            <button
-                              type="button"
-                              title="Clone Group"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                dispatch(duplicateElements(memberIds));
-                              }}
-                              className={`bg-transparent border-0 p-0.5 ${
-                                allGroupSelected ? 'text-white' : 'text-slate-400 hover:text-[#5B3B8C]'
-                              }`}
-                            >
-                              <Copy size={10} />
-                            </button>
-                            <button
-                              type="button"
-                              title="Ungroup"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                dispatch(ungroupSelectedElements({ groupId }));
-                              }}
-                              className={`bg-transparent border-0 p-0.5 ${
-                                allGroupSelected ? 'text-white' : 'text-slate-400 hover:text-[#5B3B8C]'
-                              }`}
-                            >
-                              <Ungroup size={10} />
-                            </button>
-                            <button
-                              type="button"
-                              title={allHidden ? 'Show Group' : 'Hide Group'}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                dispatch(
-                                  updateElementsBatch({
-                                    ids: memberIds,
-                                    patch: { hidden: !allHidden },
-                                  })
-                                );
-                              }}
-                              className={`bg-transparent border-0 p-0.5 ${
-                                allGroupSelected ? 'text-white' : 'text-slate-400 hover:text-slate-700'
-                              }`}
-                            >
-                              {allHidden ? <EyeOff size={10} /> : <Eye size={10} />}
-                            </button>
-                            <button
-                              type="button"
-                              title={allLocked ? 'Unlock Group' : 'Lock Group'}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                dispatch(
-                                  updateElementsBatch({
-                                    ids: memberIds,
-                                    patch: { locked: !allLocked },
-                                  })
-                                );
-                              }}
-                              className={`bg-transparent border-0 p-0.5 ${
-                                allGroupSelected ? 'text-white' : 'text-slate-400 hover:text-slate-700'
-                              }`}
-                            >
-                              {allLocked ? <Lock size={10} /> : <Unlock size={10} />}
-                            </button>
-                          </div>
-                        </div>
-
-                        {!isCollapsed && (
-                          <div className="pl-3 pr-1 pb-1 pt-0.5 space-y-0.5">
-                            {members.map((m) => {
-                              const isChildSelected = effectiveSelectedIdSet.has(m.id) && !allGroupSelected;
-                              return (
-                                <div
-                                  key={m.id}
-                                  className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded text-[10px] cursor-pointer ${
-                                    isChildSelected
-                                      ? 'bg-[#5B3B8C] text-white'
-                                      : 'text-slate-600 hover:bg-slate-200/70'
-                                  }`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (e.shiftKey) {
-                                      dispatch(selectElementOrGroup({ id: m.id, additive: true }));
-                                    } else {
-                                      dispatch(setSelectedElementId(m.id));
-                                    }
-                                  }}
-                                >
-                                  <span className={`truncate ${m.hidden ? 'opacity-50 line-through' : ''}`}>
-                                    {m.type === 'shape' || m.type === 'divider'
-                                      ? `shape · ${m.shapeKind || 'rect'}`
-                                      : m.text
-                                      ? `${m.type} · ${String(m.text).slice(0, 18)}`
-                                      : `${m.type} · ${m.semanticRole || m.id}`}
-                                  </span>
-                                  <div className="flex items-center gap-0.5 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        dispatch(
-                                          updateElement({
-                                            id: m.id,
-                                            patch: { hidden: !m.hidden },
-                                            recordHistory: true,
-                                          })
-                                        );
-                                      }}
-                                      className={`bg-transparent border-0 p-0.5 ${
-                                        isChildSelected ? 'text-white' : 'text-slate-400'
-                                      }`}
-                                    >
-                                      {m.hidden ? <EyeOff size={10} /> : <Eye size={10} />}
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }
-
-                  const el = entry.el;
-                  const isRowSelected = effectiveSelectedIdSet.has(el.id);
-                  return (
-                    <div
-                      key={el.id}
-                      className={`flex items-center justify-between gap-1 px-2 py-1 rounded text-[11px] cursor-pointer ${
-                        isRowSelected
-                          ? 'bg-[#5B3B8C] text-white'
-                          : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
-                      }`}
-                      onClick={(e) =>
-                        dispatch(
-                          selectElementOrGroup({
-                            id: el.id,
-                            additive: e.shiftKey,
-                          })
-                        )
-                      }
-                    >
-                      <span className={`truncate ${el.hidden ? 'opacity-50 line-through' : ''}`}>
-                        {el.type === 'shape' || el.type === 'divider'
-                          ? `shape · ${el.shapeKind || 'rect'}`
-                          : el.text
-                          ? `${el.type} · ${String(el.text).slice(0, 20)}`
-                          : `${el.type} · ${el.semanticRole || el.id}`}
-                      </span>
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <button
-                          type="button"
-                          title={el.hidden ? 'Show' : 'Hide'}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            dispatch(updateElement({ id: el.id, patch: { hidden: !el.hidden }, recordHistory: true }));
-                          }}
-                          className={`bg-transparent border-0 p-0.5 ${
-                            isRowSelected ? 'text-white' : 'text-slate-400 hover:text-slate-700'
-                          }`}
-                        >
-                          {el.hidden ? <EyeOff size={11} /> : <Eye size={11} />}
-                        </button>
-                        <button
-                          type="button"
-                          title={el.locked ? 'Unlock' : 'Lock'}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            dispatch(updateElement({ id: el.id, patch: { locked: !el.locked }, recordHistory: true }));
-                          }}
-                          className={`bg-transparent border-0 p-0.5 ${
-                            isRowSelected ? 'text-white' : 'text-slate-400 hover:text-slate-700'
-                          }`}
-                        >
-                          {el.locked ? <Lock size={11} /> : <Unlock size={11} />}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                });
-              })()}
+                onUpdateBatch={(ids, patch) => dispatch(updateElementsBatch({ ids, patch }))}
+                onGroupSelected={() => dispatch(groupSelectedElements())}
+                onUngroup={(groupId) => dispatch(ungroupSelectedElements({ groupId }))}
+                onDuplicate={(ids) => dispatch(duplicateElements(ids))}
+                onDeleteElements={() => dispatch(deleteSelectedElements())}
+                onReorderDirection={(direction) => dispatch(reorderElements({ direction }))}
+                onDragDropReorder={(payload) => dispatch(reorderLayerDragDrop(payload))}
+              />
             </div>
-          </div>
+          )}
         </aside>
 
         <div
@@ -1736,39 +2132,88 @@ export default function EditorPage() {
 
         {/* Center Interactive Document Canvas */}
         <div
-          className="flex-1 overflow-auto p-6 md:p-10 flex justify-center items-start"
-          onPointerDown={() => {
+          ref={canvasViewportRef}
+          onWheel={(e) => {
+            if (e.ctrlKey || e.metaKey) {
+              e.preventDefault();
+              const delta = e.deltaY > 0 ? -0.08 : 0.08;
+              dispatch(setZoom(Math.round((zoom + delta) * 100) / 100));
+            }
+          }}
+          onPointerDown={(e) => {
             setShowAllShapesMenu(false);
+            setContextMenu(null);
+            if (e.button === 1 || activeTool.mode === 'hand' || spacePressed) {
+              startViewportPan(e);
+              return;
+            }
+            if (e.button === 2) return;
             if (activeTool.mode === 'select') {
               dispatch(setSelectedElementIds([]));
             }
           }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setContextMenu({ x: e.clientX, y: e.clientY });
+          }}
+          style={{
+            cursor: activeTool.mode === 'hand' || spacePressed ? 'grab' : 'default',
+          }}
+          className="flex-1 overflow-auto p-6 md:p-10 flex justify-center items-start"
         >
           <div
             style={{
-              width: `${pageDims.w * zoom}px`,
-              height: `${pageDims.h * zoom}px`,
+              width: `${pageDims.w * zoom + (showRulers ? 20 : 0)}px`,
+              height: `${pageDims.h * zoom + (showRulers ? 20 : 0)}px`,
+              paddingTop: showRulers ? '20px' : 0,
+              paddingLeft: showRulers ? '20px' : 0,
               position: 'relative',
               flexShrink: 0,
             }}
           >
+            {showRulers && (
+              <CanvasRulersBar
+                pageDims={pageDims}
+                zoom={zoom}
+                cursorPos={cursorCanvasPos}
+                guides={activePage?.guides || []}
+                onUpdateGuides={(guides, recordHistory) =>
+                  dispatch(updatePageGuides({ guides, recordHistory }))
+                }
+              />
+            )}
             <div
               ref={canvasSheetRef}
               onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerLeave={() => setCursorCanvasPos(null)}
               style={{
                 width: `${pageDims.w}px`,
                 height: `${pageDims.h}px`,
                 transform: `scale(${zoom})`,
                 transformOrigin: 'top left',
-                backgroundColor: activePage?.backgroundColor || '#FFFFFF',
+                background: resolvePageBackgroundCss(activePage),
                 backgroundImage: showGrid
-                  ? 'linear-gradient(to right, rgba(100,116,139,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(100,116,139,0.12) 1px, transparent 1px)'
+                  ? `linear-gradient(to right, rgba(100,116,139,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(100,116,139,0.12) 1px, transparent 1px)${
+                      activePage?.backgroundFillType === 'gradient'
+                        ? `, ${resolvePageBackgroundCss(activePage)}`
+                        : ''
+                    }`
                   : undefined,
-                backgroundSize: showGrid ? '20px 20px' : undefined,
+                backgroundSize: showGrid
+                  ? activePage?.backgroundFillType === 'gradient'
+                    ? `${gridSnap}px ${gridSnap}px, 100% 100%`
+                    : `${gridSnap}px ${gridSnap}px`
+                  : undefined,
                 position: 'relative',
                 boxShadow: '0 8px 30px rgba(15, 23, 42, 0.14)',
                 overflow: 'hidden',
-                cursor: activeTool.mode !== 'select' ? 'crosshair' : 'default',
+                cursor:
+                  activeTool.mode === 'hand' || spacePressed
+                    ? 'grab'
+                    : activeTool.mode !== 'select'
+                    ? 'crosshair'
+                    : 'default',
               }}
             >
               {(activePage?.elements || []).map((el) => (
@@ -1778,13 +2223,22 @@ export default function EditorPage() {
                   isSelected={effectiveSelectedIdSet.has(el.id)}
                   isMultiSelected={selectedElements.length > 1 && effectiveSelectedIdSet.has(el.id)}
                   isEditingTextProp={editingTextId === el.id}
+                  isEditingPointsProp={editingPointsId === el.id}
+                  pointToolMode={pointToolMode}
+                  selectedPointIds={
+                    pointSelection.elementId === el.id ? pointSelection.nodeIds : []
+                  }
+                  selectedSegmentIndex={
+                    pointSelection.elementId === el.id ? pointSelection.segIdx : null
+                  }
                   zoom={zoom}
                   gridSnap={gridSnap}
                   snapEnabled={snapEnabled}
                   allElements={activePage?.elements || []}
                   selectedElements={selectedElements}
                   pageDims={pageDims}
-                  disabledInteraction={activeTool.mode !== 'select'}
+                  userGuides={activePage?.guides || []}
+                  disabledInteraction={activeTool.mode !== 'select' || spacePressed}
                   onSelect={(elId, opts = {}) =>
                     dispatch(
                       selectElementOrGroup({
@@ -1802,6 +2256,30 @@ export default function EditorPage() {
                   }
                   onCaptureSnapshot={() => dispatch(captureUndoSnapshot())}
                   onSnapGuidesChange={setSnapGuides}
+                  onContextMenuElement={(evt, targetEl) => {
+                    if (!effectiveSelectedIdSet.has(targetEl.id)) {
+                      dispatch(selectElementOrGroup({ id: targetEl.id }));
+                    }
+                    setContextMenu({ x: evt.clientX, y: evt.clientY });
+                  }}
+                  onDropImageOnShape={handleDropImageOnShape}
+                  onRequestReshapeElement={handleRequestReshapeElement}
+                  onEditingPointsChange={(elId, active) => {
+                    if (active) {
+                      setEditingPointsId(elId);
+                      setPointToolMode('edit');
+                      setPointSelection({ elementId: elId, nodeIds: [], segIdx: null });
+                    } else {
+                      setEditingPointsId((curr) => (curr === elId ? null : curr));
+                      setPointToolMode('edit');
+                      setPointSelection((curr) =>
+                        curr.elementId === elId ? { elementId: null, nodeIds: [], segIdx: null } : curr
+                      );
+                    }
+                  }}
+                  onPointSelectionChange={(elId, nodeIds, segIdx) => {
+                    setPointSelection({ elementId: elId, nodeIds: nodeIds || [], segIdx: segIdx ?? null });
+                  }}
                   onSelectionStateChange={(elId, info) => {
                     if (info) {
                       setTextSelectionInfo({ elementId: elId, ...info });
@@ -1840,7 +2318,109 @@ export default function EditorPage() {
                 />
               ))}
 
-              {/* Multi-Selection / Group Bounding Box + Floating Toolbar */}
+              {/* Single-Selection Floating Quick-Action Toolbar */}
+              {selectedElement && !editingTextId && !editingPointsId && activeTool.mode === 'select' && (() => {
+                const barOnBottom = selectedElement.y < 42;
+                const isShapeSingle = selectedElement.type === 'shape';
+                const isTextSingle =
+                  selectedElement.type === 'text' ||
+                  selectedElement.type === 'header' ||
+                  selectedElement.type === 'footer';
+                return (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="d-flex align-items-center gap-1 bg-white border border-slate-200 rounded-lg shadow-lg px-1.5 py-1"
+                    style={{
+                      position: 'absolute',
+                      left: `${Math.max(4, Math.min(pageDims.w - 220, selectedElement.x))}px`,
+                      top: barOnBottom ? `${selectedElement.y + selectedElement.h + 8}px` : `${selectedElement.y - 36}px`,
+                      pointerEvents: 'auto',
+                      whiteSpace: 'nowrap',
+                      zIndex: 960,
+                    }}
+                  >
+                    {isTextSingle && !selectedElement.locked && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingTextId(selectedElement.id)}
+                        className="btn btn-sm py-0 px-1.5 text-[10px] text-white d-inline-flex align-items-center gap-1"
+                        style={{ backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }}
+                        title="Edit Text"
+                      >
+                        <Pencil size={10} />
+                        <span>Edit</span>
+                      </button>
+                    )}
+                    {isShapeSingle && !selectedElement.locked && (
+                      <button
+                        type="button"
+                        onClick={() => handleRequestReshapeElement(selectedElement.id)}
+                        className="btn btn-sm py-0 px-1.5 text-[10px] text-white d-inline-flex align-items-center gap-1"
+                        style={{ backgroundColor: '#5B3B8C', borderColor: '#5B3B8C' }}
+                        title="Reshape Shape Anchor Points"
+                      >
+                        <PenTool size={10} />
+                        <span>Reshape</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => dispatch(duplicateElement(selectedElement.id))}
+                      className="btn btn-sm btn-outline-secondary py-0 px-1 text-[10px]"
+                      title="Duplicate (Ctrl+D)"
+                    >
+                      <Copy size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dispatch(copyElementStyle(selectedElement.id));
+                        setToastMsg('Style copied.');
+                      }}
+                      className="btn btn-sm btn-outline-secondary py-0 px-1 text-[10px]"
+                      title="Copy Style (Ctrl+Alt+C)"
+                    >
+                      <Paintbrush size={10} />
+                    </button>
+                    {clipboardStyle && (
+                      <button
+                        type="button"
+                        onClick={() => dispatch(pasteElementStyle(selectedElement.id))}
+                        className="btn btn-sm btn-outline-primary py-0 px-1.5 text-[10px]"
+                        title="Paste Style (Ctrl+Alt+V)"
+                      >
+                        Paste Style
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        dispatch(
+                          updateElement({
+                            id: selectedElement.id,
+                            patch: { locked: !selectedElement.locked },
+                            recordHistory: true,
+                          })
+                        )
+                      }
+                      className="btn btn-sm btn-outline-secondary py-0 px-1 text-[10px]"
+                      title={selectedElement.locked ? 'Unlock' : 'Lock'}
+                    >
+                      {selectedElement.locked ? <Lock size={10} /> : <Unlock size={10} />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dispatch(deleteElement(selectedElement.id))}
+                      className="btn btn-sm btn-outline-danger py-0 px-1 text-[10px]"
+                      title="Delete (Del)"
+                    >
+                      <Trash2 size={10} />
+                    </button>
+                  </div>
+                );
+              })()}
+
+              {/* Multi-Selection / Group Bounding Box + Floating Toolbar + Rotation Handle */}
               {selectedElements.length > 1 &&
                 !editingTextId &&
                 (() => {
@@ -1859,6 +2439,69 @@ export default function EditorPage() {
                   const hasAnyGroup = distinctGroupIds.length > 0;
                   const allLocked = selectedElements.every((e) => e.locked);
                   const barOnBottom = minY < 42;
+
+                  const startGroupRotate = (e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    const movable = selectedElements.filter((item) => !item.locked);
+                    if (movable.length === 0 || !canvasSheetRef.current) return;
+                    const sheetRect = canvasSheetRef.current.getBoundingClientRect();
+                    const centerCanvasX = minX + boxW / 2;
+                    const centerCanvasY = minY + boxH / 2;
+                    const cxClient = sheetRect.left + centerCanvasX * zoom;
+                    const cyClient = sheetRect.top + centerCanvasY * zoom;
+                    const startAngle = Math.atan2(e.clientY - cyClient, e.clientX - cxClient);
+                    const origItems = movable.map((item) => ({
+                      id: item.id,
+                      cx: item.x + item.w / 2,
+                      cy: item.y + item.h / 2,
+                      w: item.w,
+                      h: item.h,
+                      rot: Number(item.style?.rotation || 0),
+                    }));
+                    let snapshotCaptured = false;
+
+                    const handleMove = (mv) => {
+                      const curAngle = Math.atan2(mv.clientY - cyClient, mv.clientX - cxClient);
+                      let deltaDeg = ((curAngle - startAngle) * 180) / Math.PI;
+                      if (mv.shiftKey) {
+                        deltaDeg = Math.round(deltaDeg / 15) * 15;
+                      }
+                      if (!snapshotCaptured && Math.abs(deltaDeg) > 0.5) {
+                        snapshotCaptured = true;
+                        dispatch(captureUndoSnapshot());
+                      }
+                      if (!snapshotCaptured) return;
+
+                      const rad = (deltaDeg * Math.PI) / 180;
+                      const cosA = Math.cos(rad);
+                      const sinA = Math.sin(rad);
+                      const moves = origItems.map((it) => {
+                        const dx = it.cx - centerCanvasX;
+                        const dy = it.cy - centerCanvasY;
+                        const ncx = centerCanvasX + dx * cosA - dy * sinA;
+                        const ncy = centerCanvasY + dx * sinA + dy * cosA;
+                        let nextRot = Math.round(it.rot + deltaDeg);
+                        if (nextRot > 180) nextRot -= 360;
+                        if (nextRot <= -180) nextRot += 360;
+                        return {
+                          id: it.id,
+                          x: Math.round(ncx - it.w / 2),
+                          y: Math.round(ncy - it.h / 2),
+                          style: { rotation: nextRot },
+                        };
+                      });
+                      dispatch(moveElements({ moves, recordHistory: false }));
+                    };
+
+                    const handleUp = () => {
+                      window.removeEventListener('pointermove', handleMove);
+                      window.removeEventListener('pointerup', handleUp);
+                    };
+
+                    window.addEventListener('pointermove', handleMove);
+                    window.addEventListener('pointerup', handleUp);
+                  };
 
                   const startGroupResize = (e, dir) => {
                     e.stopPropagation();
@@ -2030,6 +2673,16 @@ export default function EditorPage() {
                         >
                           <ClipboardCopy size={10} />
                         </button>
+                        {clipboardStyle && (
+                          <button
+                            type="button"
+                            onClick={() => dispatch(pasteElementStyle())}
+                            className="btn btn-sm btn-outline-secondary py-0 px-1.5 text-[10px] d-inline-flex align-items-center gap-1"
+                            title="Paste Style to All Selected (Ctrl+Alt+V)"
+                          >
+                            <Paintbrush size={10} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => dispatch(deleteSelectedElements())}
@@ -2056,6 +2709,44 @@ export default function EditorPage() {
                         {Math.round(boxW)} × {Math.round(boxH)}
                       </div>
 
+                      {/* Group Rotation Handle */}
+                      {!allLocked && (
+                        <>
+                          <div
+                            style={{
+                              position: 'absolute',
+                              bottom: -24,
+                              right: -24,
+                              pointerEvents: 'auto',
+                            }}
+                          />
+                          <div
+                            onPointerDown={startGroupRotate}
+                            title="Drag to rotate selection around center (Hold Shift for 15° steps)"
+                            style={{
+                              position: 'absolute',
+                              bottom: -36,
+                              left: '50%',
+                              transform: 'translateX(-50%)',
+                              width: 18,
+                              height: 18,
+                              borderRadius: '9999px',
+                              backgroundColor: '#FFFFFF',
+                              border: '1.5px solid #5B3B8C',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'grab',
+                              pointerEvents: 'auto',
+                              color: '#5B3B8C',
+                              boxShadow: '0 2px 6px rgba(15,23,42,0.18)',
+                            }}
+                          >
+                            <RotateCw size={10} />
+                          </div>
+                        </>
+                      )}
+
                       {/* Group Corner Resize Handles */}
                       {!allLocked &&
                         groupHandles.map((h) => (
@@ -2077,6 +2768,39 @@ export default function EditorPage() {
                     </div>
                   );
                 })()}
+
+              <CanvasGuideLinesOverlay
+                guides={activePage?.guides || []}
+                pageDims={pageDims}
+                zoom={zoom}
+                onUpdateGuides={(guides, recordHistory) =>
+                  dispatch(updatePageGuides({ guides, recordHistory }))
+                }
+              />
+
+              {/* Live Freehand Draw Stroke Preview */}
+              {activeTool.mode === 'freehand' && freehandPoints && freehandPoints.length >= 2 && (
+                <svg
+                  width={pageDims.w}
+                  height={pageDims.h}
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    pointerEvents: 'none',
+                    zIndex: 1005,
+                    overflow: 'visible',
+                  }}
+                >
+                  <polyline
+                    fill="none"
+                    stroke="#5B3B8C"
+                    strokeWidth={2.5 / Math.max(0.5, zoom)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={freehandPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                  />
+                </svg>
+              )}
 
               {/* Smart Snap Alignment Guides */}
               {snapGuides.map((g, idx) =>
@@ -2157,6 +2881,95 @@ export default function EditorPage() {
                     {Math.round(drawBox.w)} × {Math.round(drawBox.h)}
                   </div>
                 </div>
+              )}
+
+              {/* Live Pen / Custom Shape Drawing Preview */}
+              {activeTool.mode === 'custom-shape' && penDraft?.nodes?.length > 0 && (
+                <svg
+                  width={pageDims.w}
+                  height={pageDims.h}
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    pointerEvents: 'none',
+                    zIndex: 1005,
+                    overflow: 'visible',
+                  }}
+                >
+                  {penDraft.nodes.length >= 2 && (
+                    <path
+                      d={buildCustomSvgPathD({ closed: false, nodes: penDraft.nodes })}
+                      fill="rgba(110, 71, 158, 0.14)"
+                      stroke="#5B3B8C"
+                      strokeWidth={2 / Math.max(0.5, zoom)}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  )}
+                  {penDraft.hoverPt && (() => {
+                    const last = penDraft.nodes[penDraft.nodes.length - 1];
+                    const hasOut = Number.isFinite(last.outX) && Number.isFinite(last.outY);
+                    const rubberD = hasOut
+                      ? `M ${last.x},${last.y} Q ${last.outX},${last.outY} ${penDraft.hoverPt.x},${penDraft.hoverPt.y}`
+                      : `M ${last.x},${last.y} L ${penDraft.hoverPt.x},${penDraft.hoverPt.y}`;
+                    return (
+                      <path
+                        d={rubberD}
+                        fill="none"
+                        stroke="#EC4899"
+                        strokeWidth={1.5 / Math.max(0.5, zoom)}
+                        strokeDasharray="4 4"
+                      />
+                    );
+                  })()}
+                  {penDraft.nodes.map((n, idx) => {
+                    const invZ = 1 / Math.max(0.5, zoom);
+                    const isFirst = idx === 0;
+                    const closeReady =
+                      isFirst &&
+                      penDraft.nodes.length >= 3 &&
+                      penDraft.hoverPt &&
+                      Math.hypot(penDraft.hoverPt.x - n.x, penDraft.hoverPt.y - n.y) <= 11 * invZ;
+                    return (
+                      <g key={n.id}>
+                        {Number.isFinite(n.inX) && Number.isFinite(n.inY) && (
+                          <>
+                            <line
+                              x1={n.x}
+                              y1={n.y}
+                              x2={n.inX}
+                              y2={n.inY}
+                              stroke="#EC4899"
+                              strokeWidth={invZ}
+                            />
+                            <circle cx={n.inX} cy={n.inY} r={3 * invZ} fill="#FFFFFF" stroke="#EC4899" strokeWidth={invZ} />
+                          </>
+                        )}
+                        {Number.isFinite(n.outX) && Number.isFinite(n.outY) && (
+                          <>
+                            <line
+                              x1={n.x}
+                              y1={n.y}
+                              x2={n.outX}
+                              y2={n.outY}
+                              stroke="#EC4899"
+                              strokeWidth={invZ}
+                            />
+                            <circle cx={n.outX} cy={n.outY} r={3 * invZ} fill="#FFFFFF" stroke="#EC4899" strokeWidth={invZ} />
+                          </>
+                        )}
+                        <circle
+                          cx={n.x}
+                          cy={n.y}
+                          r={(closeReady ? 6.5 : 4.2) * invZ}
+                          fill={isFirst ? '#5B3B8C' : '#FFFFFF'}
+                          stroke={closeReady ? '#EC4899' : '#5B3B8C'}
+                          strokeWidth={1.8 * invZ}
+                        />
+                      </g>
+                    );
+                  })}
+                </svg>
               )}
             </div>
           </div>
@@ -2251,13 +3064,14 @@ export default function EditorPage() {
             }
             onDeleteElement={(elId) => dispatch(deleteElement(elId))}
             onDuplicateElement={(elId) => dispatch(duplicateElement(elId))}
-            onAlignElement={(elId, alignment) =>
+            onAlignElement={(elId, alignment, alignTarget = 'auto') =>
               dispatch(
                 alignElement({
                   id: elId,
                   alignment,
                   pageWidth: pageDims.w,
                   pageHeight: pageDims.h,
+                  alignTarget,
                 })
               )
             }
@@ -2271,12 +3085,13 @@ export default function EditorPage() {
               setToastMsg(`Copied ${selectedElements.length} elements (Ctrl+V to paste).`);
             }}
             onDeleteElements={() => dispatch(deleteSelectedElements())}
-            onAlignElements={(alignment) =>
+            onAlignElements={(alignment, alignTarget = 'auto') =>
               dispatch(
                 alignElements({
                   alignment,
                   pageWidth: pageDims.w,
                   pageHeight: pageDims.h,
+                  alignTarget,
                 })
               )
             }
@@ -2295,10 +3110,85 @@ export default function EditorPage() {
               setToastMsg('Applied design change to both Hindi and English pages.');
             }}
             onUpdatePageConfig={(patch) => dispatch(updatePageConfiguration(patch))}
-            onUpdatePageProps={(patch) => dispatch(updatePageProperties(patch))}
+            onUpdatePageProps={(patch, recordHistory = true) =>
+              dispatch(updatePageProperties({ __patch: patch, recordHistory }))
+            }
+            onCaptureSnapshot={() => dispatch(captureUndoSnapshot())}
+            hasClipboardStyle={Boolean(clipboardStyle)}
+            onCopyStyle={(elId) => {
+              dispatch(copyElementStyle(elId));
+              setToastMsg('Copied element style (Ctrl+Alt+V to paste).');
+            }}
+            onPasteStyle={(elId) => dispatch(pasteElementStyle(elId))}
+            onResetTransform={(elId) => dispatch(resetElementTransform(elId))}
+            onRequestReshapeElement={handleRequestReshapeElement}
+            isEditingPoints={Boolean(selectedElement && editingPointsId === selectedElement.id)}
+            pointToolMode={pointToolMode}
+            pointSelection={pointSelection}
+            onSetEditingPoints={(elId, active) => {
+              if (active) {
+                setEditingPointsId(elId);
+                setPointToolMode('edit');
+                setPointSelection({ elementId: elId, nodeIds: [], segIdx: null });
+              } else {
+                setEditingPointsId(null);
+                setPointToolMode('edit');
+                setPointSelection({ elementId: null, nodeIds: [], segIdx: null });
+              }
+            }}
+            onSetPointToolMode={(mode) => setPointToolMode(mode)}
+            onPointSelectionChange={(elId, nodeIds, segIdx) =>
+              setPointSelection({ elementId: elId, nodeIds: nodeIds || [], segIdx: segIdx ?? null })
+            }
           />
         </aside>
       </div>
+
+      <CanvasContextMenu
+        menuState={contextMenu}
+        selectedElements={selectedElements}
+        hasClipboardElements={clipboardElements.length > 0}
+        hasClipboardStyle={Boolean(clipboardStyle)}
+        onClose={() => setContextMenu(null)}
+        onCut={() => {
+          dispatch(copySelectedElement());
+          dispatch(deleteSelectedElements());
+        }}
+        onCopy={() => {
+          dispatch(copySelectedElement());
+          setToastMsg('Copied to clipboard.');
+        }}
+        onPaste={() => dispatch(pasteElement())}
+        onDuplicate={() => dispatch(duplicateElements())}
+        onCopyStyle={() => {
+          dispatch(copyElementStyle());
+          setToastMsg('Style copied.');
+        }}
+        onPasteStyle={() => dispatch(pasteElementStyle())}
+        onReshapeShape={handleRequestReshapeElement}
+        onRemoveImageFill={(elId) =>
+          dispatch(
+            updateElement({
+              id: elId,
+              patch: {
+                style: {
+                  fillType: 'solid',
+                  backgroundColor: '#6E479E',
+                  imageFill: undefined,
+                },
+              },
+              recordHistory: true,
+            })
+          )
+        }
+        onGroup={() => dispatch(groupSelectedElements())}
+        onUngroup={() => dispatch(ungroupSelectedElements())}
+        onReorder={(direction) => dispatch(reorderElements({ direction }))}
+        onResetTransform={() => dispatch(resetElementTransform())}
+        onToggleLock={(locked) => dispatch(updateElementsBatch({ patch: { locked } }))}
+        onToggleHidden={(hidden) => dispatch(updateElementsBatch({ patch: { hidden } }))}
+        onDelete={() => dispatch(deleteSelectedElements())}
+      />
 
       {/* Modals */}
       <SwitchTemplateModal

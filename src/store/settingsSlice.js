@@ -22,6 +22,7 @@ const settingsSlice = createSlice({
       autosaveIntervalMs: 2000,
       pdfDpi: 300,
       enableAuditLogging: true,
+      customGradientPresets: [],
       auditLogs: [],
     },
     loading: false,

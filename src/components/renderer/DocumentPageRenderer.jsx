@@ -1,6 +1,13 @@
 import React from 'react';
 import { resolveAssetUrl } from '../../api/client';
-import { resolveEffectsCss, resolveFillCss } from '../../shared/styleHelpers';
+import {
+  resolveBorderCssProperties,
+  resolveBorderGradientOverlayStyle,
+  resolveEffectsCss,
+  resolveFillCss,
+  resolvePageBackgroundCss,
+  resolveTextGradientStyle,
+} from '../../shared/styleHelpers';
 import { BrandVector, StatCardIcon } from './BrandVectors';
 import { ShapeVisual } from './ShapeVisual';
 
@@ -56,14 +63,21 @@ export function StaticElementVisual({ element }) {
     const isVector = src.startsWith('svg:');
     const isLogoCard = element.type === 'logo-card';
     const fill = resolveFillCss(s, isLogoCard ? '#FFFFFF' : 'transparent');
-    const bw = s.borderWidth ?? (isLogoCard ? 1.5 : 0);
-    const bc = s.borderColor || (isLogoCard ? '#9E82C4' : '#CBD5E1');
-    const bs = s.borderStyle || 'solid';
+    const bProps = resolveBorderCssProperties(
+      s,
+      isLogoCard ? '#9E82C4' : '#CBD5E1',
+      s.borderWidth ?? (isLogoCard ? 1.5 : 0)
+    );
+    const bw = bProps.width;
     const pad = s.padding ?? (isLogoCard ? 8 : 0);
+    const cardRadius = s.borderRadius || (isLogoCard ? '10px' : '0px');
+    const cardBorderOverlay = resolveBorderGradientOverlayStyle(s, cardRadius, bw);
     const cardStyle = {
       background: fill.isNone ? 'transparent' : fill.backgroundCss,
-      border: bw > 0 ? `${bw}px ${bs} ${bc}` : undefined,
-      borderRadius: s.borderRadius || (isLogoCard ? '10px' : '0px'),
+      border: bw > 0 && !cardBorderOverlay ? `${bw}px ${bProps.borderStyle} ${bProps.color}` : undefined,
+      outline: bProps.outlineCss,
+      outlineOffset: bProps.outlineWidth > 0 ? `${bProps.outlineOffset}px` : undefined,
+      borderRadius: cardRadius,
       padding: pad > 0 ? `${pad}px` : undefined,
       boxShadow:
         effects.boxShadow || (isLogoCard ? '0 2px 8px rgba(102, 69, 149, 0.08)' : undefined),
@@ -72,6 +86,7 @@ export function StaticElementVisual({ element }) {
     return (
       <div
         style={{
+          position: 'relative',
           width: '100%',
           height: '100%',
           display: 'flex',
@@ -97,13 +112,16 @@ export function StaticElementVisual({ element }) {
         ) : (
           <div className="text-xs text-slate-400">No Image</div>
         )}
+        {cardBorderOverlay && <div style={cardBorderOverlay} />}
       </div>
     );
   }
 
   if (element.type === 'stat-cards') {
     const cards = element.cards || [];
-    const hasCustomFill = Boolean(s.fillType || s.backgroundColor || s.backgroundGradient);
+    const hasCustomFill = Boolean(
+      s.fillType || s.backgroundColor || s.backgroundGradient || s.gradientConfig?.stops?.length
+    );
     const ribbonFill = resolveFillCss(s, '#8B5BB0');
     const ribbonBg = !hasCustomFill
       ? 'linear-gradient(90deg, #8B5BB0 0%, #D96497 55%, #8D5DB2 100%)'
@@ -112,9 +130,12 @@ export function StaticElementVisual({ element }) {
       : ribbonFill.backgroundCss;
     const ribbonRadius =
       s.borderRadius !== undefined && s.borderRadius !== '' ? s.borderRadius : '34px';
-    const ribbonBorder = s.borderWidth
-      ? `${s.borderWidth}px ${s.borderStyle || 'solid'} ${s.borderColor || '#9E82C4'}`
-      : undefined;
+    const ribbonBorderProps = resolveBorderCssProperties(s, '#9E82C4', s.borderWidth);
+    const ribbonBorderOverlay = resolveBorderGradientOverlayStyle(s, ribbonRadius, ribbonBorderProps.width);
+    const ribbonBorder =
+      ribbonBorderProps.width && !ribbonBorderOverlay
+        ? `${ribbonBorderProps.width}px ${ribbonBorderProps.borderStyle} ${ribbonBorderProps.color}`
+        : undefined;
 
     return (
       <div
@@ -141,7 +162,9 @@ export function StaticElementVisual({ element }) {
             opacity: 0.92,
             boxShadow: effects.boxShadow,
           }}
-        />
+        >
+          {ribbonBorderOverlay && <div style={ribbonBorderOverlay} />}
+        </div>
         <div
           style={{
             position: 'relative',
@@ -258,6 +281,10 @@ export function StaticElementVisual({ element }) {
   // Text / Header / Footer
   const safeHtml = resolveElementRichHtml(element);
   const textFill = resolveFillCss(s, 'transparent');
+  const textGradStyle = resolveTextGradientStyle(s);
+  const textBorderRadius = s.borderRadius || '0px';
+  const textBorderProps = resolveBorderCssProperties(s, '#CBD5E1', s.borderWidth);
+  const textBorderOverlay = resolveBorderGradientOverlayStyle(s, textBorderRadius, textBorderProps.width);
   const justifyContent =
     s.verticalAlign === 'middle'
       ? 'center'
@@ -268,6 +295,7 @@ export function StaticElementVisual({ element }) {
   return (
     <div
       style={{
+        position: 'relative',
         width: '100%',
         height: '100%',
         fontFamily: s.fontFamily || "'DM Sans', 'Noto Sans Devanagari', sans-serif",
@@ -282,10 +310,13 @@ export function StaticElementVisual({ element }) {
         lineHeight: s.lineHeight ?? 1.5,
         letterSpacing: s.letterSpacing ? `${s.letterSpacing}px` : undefined,
         padding: `${s.padding ?? 4}px`,
-        borderRadius: s.borderRadius || '0px',
-        border: s.borderWidth
-          ? `${s.borderWidth}px ${s.borderStyle || 'solid'} ${s.borderColor || '#CBD5E1'}`
-          : undefined,
+        borderRadius: textBorderRadius,
+        border:
+          textBorderProps.width && !textBorderOverlay
+            ? `${textBorderProps.width}px ${textBorderProps.borderStyle} ${textBorderProps.color}`
+            : undefined,
+        outline: textBorderProps.outlineCss,
+        outlineOffset: textBorderProps.outlineWidth > 0 ? `${textBorderProps.outlineOffset}px` : undefined,
         boxShadow: effects.boxShadow,
         filter: effects.layerBlurFilter,
         mixBlendMode: blendMode,
@@ -299,9 +330,10 @@ export function StaticElementVisual({ element }) {
     >
       <div
         className="doc-editable-rich"
-        style={{ width: '100%' }}
+        style={{ width: '100%', ...(textGradStyle || {}) }}
         dangerouslySetInnerHTML={{ __html: safeHtml }}
       />
+      {textBorderOverlay && <div style={textBorderOverlay} />}
     </div>
   );
 }
@@ -336,7 +368,7 @@ export function DocumentPageRenderer({
           height: `${dims.h}px`,
           transform: `scale(${scale})`,
           transformOrigin: 'top left',
-          backgroundColor: page?.backgroundColor || '#FFFFFF',
+          background: resolvePageBackgroundCss(page),
           position: 'relative',
           overflow: 'hidden',
         }}

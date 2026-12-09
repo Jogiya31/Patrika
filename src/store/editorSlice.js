@@ -113,6 +113,97 @@ function cloneElementsWithRemappedIds(elements, offsetX = 24, offsetY = 24, base
   });
 }
 
+function ensurePageGroupsMap(page) {
+  if (!page) return {};
+  if (!page.groups) page.groups = {};
+  for (const el of page.elements || []) {
+    if (el.groupId && !page.groups[el.groupId]) {
+      page.groups[el.groupId] = {
+        id: el.groupId,
+        name: el.groupName || 'Group',
+        parentGroupId: null,
+        collapsed: false,
+      };
+    }
+  }
+  return page.groups;
+}
+
+function getTopAncestorGroupId(page, groupId) {
+  if (!page || !groupId) return null;
+  const groups = page.groups || {};
+  let curr = groupId;
+  const seen = new Set();
+  while (curr && groups[curr]?.parentGroupId && !seen.has(curr)) {
+    seen.add(curr);
+    curr = groups[curr].parentGroupId;
+  }
+  return curr;
+}
+
+function getDescendantGroupIds(page, rootGroupId) {
+  const result = new Set([rootGroupId]);
+  const groups = page?.groups || {};
+  let added = true;
+  while (added) {
+    added = false;
+    for (const [gid, meta] of Object.entries(groups)) {
+      if (meta?.parentGroupId && result.has(meta.parentGroupId) && !result.has(gid)) {
+        result.add(gid);
+        added = true;
+      }
+    }
+  }
+  return result;
+}
+
+function getElementsInGroupTree(page, rootGroupId) {
+  if (!page || !rootGroupId) return [];
+  const gids = getDescendantGroupIds(page, rootGroupId);
+  return (page.elements || []).filter((e) => e.groupId && gids.has(e.groupId)).map((e) => e.id);
+}
+
+const STYLE_CLIPBOARD_KEYS = [
+  'fillType',
+  'backgroundColor',
+  'backgroundGradient',
+  'gradientStart',
+  'gradientEnd',
+  'gradientAngle',
+  'gradientConfig',
+  'imageFill',
+  'patternFill',
+  'backdropFillType',
+  'backdropColor',
+  'backdropGradientStart',
+  'backdropGradientEnd',
+  'backdropGradientAngle',
+  'backdropGradientConfig',
+  'borderRadius',
+  'borderColor',
+  'borderOpacity',
+  'borderFillType',
+  'borderGradient',
+  'borderWidth',
+  'borderStyle',
+  'outlineWidth',
+  'outlineColor',
+  'outlineOffset',
+  'opacity',
+  'shadow',
+  'shadowPreset',
+  'shadowX',
+  'shadowY',
+  'shadowBlur',
+  'shadowSpread',
+  'shadowColor',
+  'shadowOpacity',
+  'shadowInset',
+  'shadows',
+  'blur',
+  'mixBlendMode',
+];
+
 const editorSlice = createSlice({
   name: 'editor',
   initialState: {
@@ -122,6 +213,7 @@ const editorSlice = createSlice({
     selectedElementIds: [],
     clipboardElement: null,
     clipboardElements: [],
+    clipboardStyle: null,
     zoom: 0.85,
     loading: false,
     error: null,
@@ -144,12 +236,31 @@ const editorSlice = createSlice({
       syncSelection(state, Array.isArray(action.payload) ? action.payload : []);
     },
     selectElementOrGroup: (state, action) => {
-      const { id, additive = false, isolate = false } = action.payload || {};
+      const { id, groupId, additive = false, isolate = false } = action.payload || {};
+      const page = state.doc?.editableContent?.pages?.[state.activePageIndex];
+      if (!page) {
+        if (!additive) syncSelection(state, []);
+        return;
+      }
+
+      if (groupId) {
+        const gIds = getElementsInGroupTree(page, groupId);
+        if (gIds.length === 0) return;
+        if (additive) {
+          const current = new Set(state.selectedElementIds || []);
+          const allIn = gIds.every((tid) => current.has(tid));
+          gIds.forEach((tid) => (allIn ? current.delete(tid) : current.add(tid)));
+          syncSelection(state, Array.from(current));
+          return;
+        }
+        syncSelection(state, gIds);
+        return;
+      }
+
       if (!id) {
         if (!additive) syncSelection(state, []);
         return;
       }
-      const page = state.doc?.editableContent?.pages?.[state.activePageIndex];
       const el = page?.elements?.find((e) => e.id === id);
       if (!el) {
         if (!additive) syncSelection(state, []);
@@ -161,9 +272,8 @@ const editorSlice = createSlice({
         return;
       }
 
-      const targetIds = el.groupId
-        ? page.elements.filter((item) => item.groupId === el.groupId).map((item) => item.id)
-        : [el.id];
+      const topGid = el.groupId ? getTopAncestorGroupId(page, el.groupId) : null;
+      const targetIds = topGid ? getElementsInGroupTree(page, topGid) : [el.id];
 
       if (additive) {
         const current = new Set(state.selectedElementIds || []);
@@ -207,8 +317,13 @@ const editorSlice = createSlice({
       if (!state.doc) return;
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page) return;
-      pushUndoSnapshot(state);
-      Object.assign(page, action.payload);
+      const payload = action.payload || {};
+      const hasMeta = Object.prototype.hasOwnProperty.call(payload, '__patch');
+      const patch = hasMeta ? payload.__patch : payload;
+      const recordHistory = hasMeta ? payload.recordHistory !== false : true;
+      if (recordHistory) pushUndoSnapshot(state);
+      else state.isDirty = true;
+      Object.assign(page, patch);
     },
     addPage: (state, action) => {
       if (!state.doc) return;
@@ -350,13 +465,36 @@ const editorSlice = createSlice({
       if (members.length < 2) return;
 
       pushUndoSnapshot(state);
-      const existingGroups = new Set(page.elements.map((el) => el.groupId).filter(Boolean));
+      const groupsMap = ensurePageGroupsMap(page);
+      const existingCount = Object.keys(groupsMap).length;
       const groupId = `grp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-      const groupName = (name && String(name).trim()) || `Group ${existingGroups.size + 1}`;
+      const groupName = (name && String(name).trim()) || `Group ${existingCount + 1}`;
+      groupsMap[groupId] = {
+        id: groupId,
+        name: groupName,
+        parentGroupId: null,
+        collapsed: false,
+      };
 
-      page.elements = page.elements.map((el) =>
-        targetIds.has(el.id) ? { ...el, groupId, groupName } : el
-      );
+      // Preserve existing sub-groups when all of their elements are included in the new parent group
+      const subGroupIds = new Set(members.map((m) => m.groupId).filter(Boolean));
+      const preservedSubGroups = new Set();
+      for (const sgid of subGroupIds) {
+        const topGid = getTopAncestorGroupId(page, sgid);
+        const topMembers = getElementsInGroupTree(page, topGid);
+        if (topMembers.length > 0 && topMembers.every((mid) => targetIds.has(mid))) {
+          if (groupsMap[topGid]) {
+            groupsMap[topGid].parentGroupId = groupId;
+          }
+          getDescendantGroupIds(page, topGid).forEach((d) => preservedSubGroups.add(d));
+        }
+      }
+
+      page.elements = page.elements.map((el) => {
+        if (!targetIds.has(el.id)) return el;
+        if (el.groupId && preservedSubGroups.has(el.groupId)) return el;
+        return { ...el, groupId, groupName };
+      });
       syncSelection(state, members.map((m) => m.id));
     },
     ungroupSelectedElements: (state, action) => {
@@ -365,6 +503,7 @@ const editorSlice = createSlice({
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page) return;
 
+      const groupsMap = ensurePageGroupsMap(page);
       const targetIds = new Set(getEffectiveSelectionIds(state, ids));
       const groupIdsToBreak = new Set();
       if (groupId) {
@@ -372,23 +511,35 @@ const editorSlice = createSlice({
       } else {
         page.elements.forEach((el) => {
           if (targetIds.has(el.id) && el.groupId) {
-            groupIdsToBreak.add(el.groupId);
+            groupIdsToBreak.add(getTopAncestorGroupId(page, el.groupId));
           }
         });
       }
       if (groupIdsToBreak.size === 0) return;
 
       pushUndoSnapshot(state);
-      const ungroupedIds = [];
+      const releasedIds = [];
+      for (const gid of groupIdsToBreak) {
+        for (const meta of Object.values(groupsMap)) {
+          if (meta.parentGroupId === gid) {
+            meta.parentGroupId = groupsMap[gid]?.parentGroupId || null;
+          }
+        }
+        delete groupsMap[gid];
+      }
+
       page.elements = page.elements.map((el) => {
-        if (!el.groupId || !groupIdsToBreak.has(el.groupId)) return el;
-        ungroupedIds.push(el.id);
+        if (!el.groupId || !groupIdsToBreak.has(el.groupId)) {
+          if (targetIds.has(el.id)) releasedIds.push(el.id);
+          return el;
+        }
+        releasedIds.push(el.id);
         const next = { ...el };
         delete next.groupId;
         delete next.groupName;
         return next;
       });
-      syncSelection(state, ungroupedIds);
+      syncSelection(state, releasedIds);
     },
     renameGroup: (state, action) => {
       if (!state.doc) return;
@@ -396,9 +547,140 @@ const editorSlice = createSlice({
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page || !groupId) return;
       pushUndoSnapshot(state);
+      const groupsMap = ensurePageGroupsMap(page);
+      if (groupsMap[groupId]) {
+        groupsMap[groupId].name = name;
+      }
       page.elements = page.elements.map((el) =>
         el.groupId === groupId ? { ...el, groupName: name } : el
       );
+    },
+    toggleGroupCollapsed: (state, action) => {
+      if (!state.doc) return;
+      const groupId = action.payload;
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      if (!page || !groupId) return;
+      const groupsMap = ensurePageGroupsMap(page);
+      if (groupsMap[groupId]) {
+        groupsMap[groupId].collapsed = !groupsMap[groupId].collapsed;
+      }
+    },
+    renameElementLayer: (state, action) => {
+      if (!state.doc) return;
+      const { id, name } = action.payload || {};
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      if (!page || !id) return;
+      const el = page.elements.find((e) => e.id === id);
+      if (!el) return;
+      pushUndoSnapshot(state);
+      el.name = String(name || '').trim() || undefined;
+    },
+    reorderLayerDragDrop: (state, action) => {
+      if (!state.doc) return;
+      const { draggedIds = [], targetId = null, position = 'before', targetGroupId = undefined } = action.payload || {};
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      if (!page || !draggedIds.length) return;
+      const dragSet = new Set(draggedIds);
+      if (targetId && dragSet.has(targetId)) return;
+
+      pushUndoSnapshot(state);
+      const groupsMap = ensurePageGroupsMap(page);
+      // Display order in Layers panel is top-to-bottom = highest zIndex -> lowest zIndex
+      const topToBottom = [...page.elements].sort((a, b) => (b.zIndex || 1) - (a.zIndex || 1));
+      const moving = topToBottom.filter((e) => dragSet.has(e.id));
+      const remaining = topToBottom.filter((e) => !dragSet.has(e.id));
+
+      if (targetGroupId !== undefined) {
+        const gMeta = targetGroupId ? groupsMap[targetGroupId] : null;
+        moving.forEach((m) => {
+          if (targetGroupId) {
+            m.groupId = targetGroupId;
+            m.groupName = gMeta?.name || 'Group';
+          } else {
+            delete m.groupId;
+            delete m.groupName;
+          }
+        });
+      }
+
+      if (targetId) {
+        const tIdx = remaining.findIndex((e) => e.id === targetId);
+        if (tIdx !== -1) {
+          const insertIdx = position === 'after' ? tIdx + 1 : tIdx;
+          remaining.splice(insertIdx, 0, ...moving);
+        } else {
+          remaining.unshift(...moving);
+        }
+      } else {
+        remaining.unshift(...moving);
+      }
+
+      const total = remaining.length;
+      remaining.forEach((el, idx) => {
+        el.zIndex = total - idx;
+      });
+    },
+    resetElementTransform: (state, action) => {
+      if (!state.doc) return;
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      const targetIds = new Set(getEffectiveSelectionIds(state, action.payload));
+      if (!page || targetIds.size === 0) return;
+      pushUndoSnapshot(state);
+      page.elements.forEach((el) => {
+        if (!targetIds.has(el.id) || el.locked) return;
+        el.style = {
+          ...(el.style || {}),
+          rotation: 0,
+          flipX: false,
+          flipY: false,
+        };
+      });
+    },
+    copyElementStyle: (state, action) => {
+      if (!state.doc) return;
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      const ids = getEffectiveSelectionIds(state, action.payload);
+      const source = page?.elements?.find((e) => e.id === ids[0]);
+      if (!source?.style) return;
+      const copied = {};
+      for (const key of STYLE_CLIPBOARD_KEYS) {
+        if (source.style[key] !== undefined) {
+          copied[key] = JSON.parse(JSON.stringify(source.style[key]));
+        }
+      }
+      if (source.type === 'text' || source.type === 'header' || source.type === 'footer') {
+        ['color', 'textFillType', 'textGradient', 'fontFamily', 'fontWeight', 'fontStyle', 'letterSpacing'].forEach(
+          (k) => {
+            if (source.style[k] !== undefined) {
+              copied[k] = JSON.parse(JSON.stringify(source.style[k]));
+            }
+          }
+        );
+      }
+      state.clipboardStyle = copied;
+    },
+    pasteElementStyle: (state, action) => {
+      if (!state.doc || !state.clipboardStyle) return;
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      const targetIds = new Set(getEffectiveSelectionIds(state, action.payload));
+      if (!page || targetIds.size === 0) return;
+      pushUndoSnapshot(state);
+      page.elements.forEach((el) => {
+        if (!targetIds.has(el.id) || el.locked) return;
+        el.style = {
+          ...(el.style || {}),
+          ...JSON.parse(JSON.stringify(state.clipboardStyle)),
+        };
+      });
+    },
+    updatePageGuides: (state, action) => {
+      if (!state.doc) return;
+      const page = state.doc.editableContent?.pages?.[state.activePageIndex];
+      if (!page) return;
+      const { guides = [], recordHistory = false } = action.payload || {};
+      if (recordHistory) pushUndoSnapshot(state);
+      else state.isDirty = true;
+      page.guides = guides;
     },
     applySharedDesignToAllPages: (state, action) => {
       if (!state.doc) return;
@@ -467,7 +749,7 @@ const editorSlice = createSlice({
     },
     alignElement: (state, action) => {
       if (!state.doc) return;
-      const { id, alignment, pageWidth, pageHeight } = action.payload || {};
+      const { id, alignment, pageWidth, pageHeight, alignTarget = 'auto' } = action.payload || {};
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page || !id) return;
       const moves = computeAlignedElementMoves(
@@ -475,7 +757,8 @@ const editorSlice = createSlice({
         [id],
         alignment,
         pageWidth,
-        pageHeight
+        pageHeight,
+        alignTarget
       );
       if (moves.length === 0) return;
       pushUndoSnapshot(state);
@@ -490,7 +773,7 @@ const editorSlice = createSlice({
     },
     alignElements: (state, action) => {
       if (!state.doc) return;
-      const { ids, alignment, pageWidth, pageHeight } = action.payload || {};
+      const { ids, alignment, pageWidth, pageHeight, alignTarget = 'auto' } = action.payload || {};
       const page = state.doc.editableContent?.pages?.[state.activePageIndex];
       if (!page) return;
       const effectiveIds = getEffectiveSelectionIds(state, ids);
@@ -501,7 +784,8 @@ const editorSlice = createSlice({
         effectiveIds,
         alignment,
         pageWidth,
-        pageHeight
+        pageHeight,
+        alignTarget
       );
       if (moves.length === 0) return;
 
@@ -739,6 +1023,13 @@ export const {
   groupSelectedElements,
   ungroupSelectedElements,
   renameGroup,
+  toggleGroupCollapsed,
+  renameElementLayer,
+  reorderLayerDragDrop,
+  resetElementTransform,
+  copyElementStyle,
+  pasteElementStyle,
+  updatePageGuides,
   applySharedDesignToAllPages,
   deleteElement,
   deleteSelectedElements,

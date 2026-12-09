@@ -6,7 +6,8 @@ export const SHAPE_CATEGORIES = [
       { kind: 'rect', label: 'Rectangle', shortcut: 'R', defaultW: 180, defaultH: 100, defaultRadius: '0px' },
       { kind: 'rounded-rect', label: 'Rounded Card', defaultW: 220, defaultH: 120, defaultRadius: '14px' },
       { kind: 'pill', label: 'Capsule Strip', defaultW: 200, defaultH: 48, defaultRadius: '9999px' },
-      { kind: 'circle', label: 'Circle / Ellipse', shortcut: 'O', defaultW: 120, defaultH: 120, defaultRadius: '9999px' },
+      { kind: 'circle', label: 'Circle', shortcut: 'O', defaultW: 120, defaultH: 120, defaultRadius: '9999px' },
+      { kind: 'ellipse', label: 'Ellipse', defaultW: 180, defaultH: 110, defaultRadius: '9999px' },
       { kind: 'circle-ring', label: 'Ring Frame', defaultW: 120, defaultH: 120, defaultStrokeWidth: 6 },
     ],
   },
@@ -18,8 +19,10 @@ export const SHAPE_CATEGORIES = [
       { kind: 'diamond', label: 'Diamond', defaultW: 120, defaultH: 120 },
       { kind: 'pentagon', label: 'Pentagon', defaultW: 120, defaultH: 115 },
       { kind: 'hexagon', label: 'Hexagon', defaultW: 124, defaultH: 110 },
+      { kind: 'octagon', label: 'Octagon', defaultW: 120, defaultH: 120 },
       { kind: 'star', label: 'Star', defaultW: 120, defaultH: 120 },
       { kind: 'seal-burst', label: 'Official Seal', defaultW: 130, defaultH: 130 },
+      { kind: 'badge-shield', label: 'Shield Badge', defaultW: 116, defaultH: 132 },
     ],
   },
   {
@@ -27,6 +30,8 @@ export const SHAPE_CATEGORIES = [
     label: 'Lines & Connectors',
     items: [
       { kind: 'line', label: 'Line Divider', shortcut: 'L', isDivider: true, defaultW: 420, defaultH: 4 },
+      { kind: 'curved-line', label: 'Curved Connector', defaultW: 200, defaultH: 72 },
+      { kind: 'elbow-connector', label: 'Elbow Connector', defaultW: 180, defaultH: 90 },
       { kind: 'arrow', label: 'Arrow', defaultW: 180, defaultH: 44 },
       { kind: 'double-arrow', label: 'Double Arrow', defaultW: 200, defaultH: 44 },
       { kind: 'chevron', label: 'Chevron Ribbon', defaultW: 180, defaultH: 64 },
@@ -34,15 +39,25 @@ export const SHAPE_CATEGORIES = [
   },
   {
     id: 'newsletter',
-    label: 'Newsletter Graphics',
+    label: 'Decorative & Banners',
     items: [
       { kind: 'ribbon-wave', label: 'Wave Banner', defaultW: 794, defaultH: 96 },
+      { kind: 'banner-ribbon', label: 'Ribbon Banner', defaultW: 260, defaultH: 72 },
       { kind: 'arch', label: 'Arch Dome', defaultW: 160, defaultH: 140 },
       { kind: 'corner-bracket', label: 'Corner Frame', defaultW: 140, defaultH: 140 },
       { kind: 'callout-bubble', label: 'Callout Box', defaultW: 210, defaultH: 110 },
       { kind: 'diagonal-stripes-teal', label: 'Teal Stripes', defaultW: 220, defaultH: 80 },
       { kind: 'diagonal-stripes-gray', label: 'Slate Stripes', defaultW: 220, defaultH: 80 },
       { kind: 'dot-grid', label: 'Dot Pattern', defaultW: 160, defaultH: 120 },
+    ],
+  },
+  {
+    id: 'abstract',
+    label: 'Abstract & Organic',
+    items: [
+      { kind: 'blob-organic', label: 'Organic Blob', defaultW: 160, defaultH: 150 },
+      { kind: 'blob-pebble', label: 'Soft Pebble', defaultW: 170, defaultH: 130 },
+      { kind: 'blob-splash', label: 'Fluid Splash', defaultW: 160, defaultH: 160 },
     ],
   },
 ];
@@ -67,6 +82,7 @@ export function createShapeElement(shapeMeta, coords = {}, zIndex = 4) {
   const x = Math.round(coords.x ?? 80);
   const y = Math.round(coords.y ?? 160);
   const isLine = kind === 'line' || Boolean(shapeMeta?.isDivider);
+  const isOpenConnector = kind === 'curved-line' || kind === 'elbow-connector';
 
   let defaultColor = '#6E479E';
   let fillType = 'solid';
@@ -76,6 +92,11 @@ export function createShapeElement(shapeMeta, coords = {}, zIndex = 4) {
   if (isLine) {
     defaultColor = '#64748B';
     borderColor = '#64748B';
+  } else if (isOpenConnector) {
+    fillType = 'none';
+    defaultColor = 'transparent';
+    borderColor = '#6E479E';
+    borderWidth = 3;
   } else if (kind === 'circle-ring' || kind === 'corner-bracket') {
     fillType = 'none';
     defaultColor = 'transparent';
@@ -90,6 +111,7 @@ export function createShapeElement(shapeMeta, coords = {}, zIndex = 4) {
   }
 
   return {
+    name: shapeMeta?.label || kind,
     type: isLine ? 'divider' : 'shape',
     semanticRole: isLine ? 'divider' : 'decoration',
     shapeKind: kind,
@@ -106,6 +128,7 @@ export function createShapeElement(shapeMeta, coords = {}, zIndex = 4) {
       gradientAngle: 90,
       borderRadius: shapeMeta?.defaultRadius || '0px',
       borderColor,
+      borderOpacity: 1,
       borderWidth,
       borderStyle: 'solid',
       opacity: kind === 'diagonal-stripes-teal' || kind === 'diagonal-stripes-gray' || kind === 'dot-grid' ? 0.7 : 1,

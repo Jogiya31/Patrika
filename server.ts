@@ -31,13 +31,21 @@ import {
   PageConfiguration,
 } from './src/shared/templateDefinitions.ts';
 import {
+  buildCssGradient,
   buildRoundedPolygonPath,
   parseCornerRadius,
   resolveBackdropCss,
+  resolveBorderCssProperties,
+  resolveBorderGradientOverlayStyle,
   resolveEffectsCss,
+  resolveElementGradientConfig,
   resolveFillCss,
+  resolvePageBackgroundCss,
   resolveShapeBorderRadius,
+  resolveSvgGradientData,
+  resolveTextGradientStyle,
 } from './src/shared/styleHelpers.js';
+import { buildCustomSvgPathD } from './src/shared/customShapeHelpers.js';
 import { cleanLegacyPages } from './src/shared/docHtmlParser.js';
 
 dotenv.config();
@@ -141,6 +149,7 @@ interface PortalSettings {
   autosaveIntervalMs: number;
   pdfDpi: number;
   enableAuditLogging: boolean;
+  customGradientPresets?: Array<Record<string, unknown>>;
   updatedAt: string;
 }
 
@@ -319,6 +328,7 @@ function loadDatabase(): PortalDatabase {
         autosaveIntervalMs: 2000,
         pdfDpi: 300,
         enableAuditLogging: true,
+        customGradientPresets: [],
         updatedAt: now,
       },
       auditLogs: [],
@@ -588,7 +598,7 @@ function renderDocumentToSelfContainedHtml(doc: StoredDocument, scope: string): 
         .sort((a, b) => (a.zIndex || 1) - (b.zIndex || 1))
         .map((el) => renderElementHtml(el))
         .join('\n');
-      return `<section class="doc-page" style="width:${wPx}px;height:${hPx}px;background:${escapeHtml(page.backgroundColor || '#ffffff')};position:relative;overflow:hidden;margin:0 auto 24px auto;box-shadow:0 4px 18px rgba(15,23,42,0.12);">${els}</section>`;
+      return `<section class="doc-page" style="width:${wPx}px;height:${hPx}px;background:${escapeHtml(resolvePageBackgroundCss(page))};position:relative;overflow:hidden;margin:0 auto 24px auto;box-shadow:0 4px 18px rgba(15,23,42,0.12);">${els}</section>`;
     })
     .join('\n');
 
@@ -639,6 +649,77 @@ function svgStarPts(count: number, outerR: number, innerR: number): Array<[numbe
   return pts;
 }
 
+function styleObjToCssText(obj: Record<string, unknown> | null | undefined): string {
+  if (!obj) return '';
+  return Object.entries(obj)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => {
+      const prop = k.startsWith('Webkit')
+        ? `-webkit-${k.slice(6).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`
+        : k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+      return `${prop}:${v};`;
+    })
+    .join('');
+}
+
+function buildSvgGradientDefMarkup(id: string, svgGradData: ReturnType<typeof resolveSvgGradientData> | null): string {
+  if (!svgGradData || svgGradData.kind === 'conic') return '';
+  const stopsHtml = svgGradData.stops
+    .map(
+      (st: { position: number; color: string; opacity: number }) =>
+        `<stop offset="${st.position}%" stop-color="${escapeHtml(st.color)}" stop-opacity="${st.opacity}"/>`
+    )
+    .join('');
+  if (svgGradData.kind === 'radial') {
+    return `<radialGradient id="${id}" cx="${svgGradData.cx}" cy="${svgGradData.cy}" r="${svgGradData.r}">${stopsHtml}</radialGradient>`;
+  }
+  return `<linearGradient id="${id}" x1="${svgGradData.x1}" y1="${svgGradData.y1}" x2="${svgGradData.x2}" y2="${svgGradData.y2}">${stopsHtml}</linearGradient>`;
+}
+
+function resolveExportAssetSrc(src: string): string {
+  if (!src) return '';
+  if (src.startsWith('/api/assets/')) {
+    const assetId = src.split('/')[3];
+    const found = db.assets.find((a) => a.id === assetId);
+    if (found?.dataUrl) return found.dataUrl;
+  }
+  return src;
+}
+
+function renderImageFillHtmlInner(imageFillData: ReturnType<typeof resolveFillCss>['imageFillData']): string {
+  if (!imageFillData?.hasImage) return '';
+  const resolvedSrc = resolveExportAssetSrc(imageFillData.src);
+  if (
+    !resolvedSrc.startsWith('data:image/') &&
+    !resolvedSrc.startsWith('http://') &&
+    !resolvedSrc.startsWith('https://')
+  ) {
+    return '';
+  }
+  const imgStyle = [
+    'width:100%',
+    'height:100%',
+    'display:block',
+    `object-fit:${escapeHtml(imageFillData.objectFit)}`,
+    `opacity:${imageFillData.opacity}`,
+    imageFillData.filterCss ? `filter:${escapeHtml(imageFillData.filterCss)}` : '',
+    imageFillData.transformCss ? `transform:${escapeHtml(imageFillData.transformCss)}` : '',
+    'transform-origin:center center',
+    'pointer-events:none',
+  ]
+    .filter(Boolean)
+    .join(';');
+  const overlayHtml = imageFillData.overlayBackground
+    ? `<div style="position:absolute;inset:0;background:${escapeHtml(imageFillData.overlayBackground)};pointer-events:none;"></div>`
+    : '';
+  return `<img src="${escapeHtml(resolvedSrc)}" alt="" style="${imgStyle}" />${overlayHtml}`;
+}
+
+function renderPatternFillHtmlInner(patternCss: ReturnType<typeof resolveFillCss>['patternCss']): string {
+  if (!patternCss) return '';
+  return `<div style="width:100%;height:100%;background-color:${escapeHtml(patternCss.backgroundColor)};background-image:${escapeHtml(patternCss.backgroundImage)};background-size:${escapeHtml(patternCss.backgroundSize)};background-position:${escapeHtml(patternCss.backgroundPosition)};pointer-events:none;"></div>`;
+}
+
 function renderShapeHtml(el: DocumentElement, base: string): string {
   const s = el.style || {};
   const kind = el.shapeKind || (el.type === 'divider' ? 'line' : 'rect');
@@ -654,22 +735,40 @@ function renderShapeHtml(el: DocumentElement, base: string): string {
   const parsedCorner = parseCornerRadius(rawRadius);
   const cornerPx = Math.max(parsedCorner.tl, parsedCorner.tr, parsedCorner.br, parsedCorner.bl);
 
-  const isNone = s.fillType === 'none' || s.backgroundColor === 'transparent';
-  const isGrad = s.fillType === 'gradient' || (!s.fillType && Boolean(s.backgroundGradient));
+  const fillResolved = resolveFillCss(s, '#6E479E');
+  const isNone = fillResolved.isNone;
+  const isGrad = fillResolved.isGradient;
+  const isImage = fillResolved.isImage && Boolean(fillResolved.imageFillData?.hasImage);
+  const isPattern = fillResolved.isPattern && Boolean(fillResolved.patternCss);
   const fillCol = isNone ? 'transparent' : escapeHtml(s.backgroundColor || '#6E479E');
-  const gradStart = escapeHtml(s.gradientStart || '#6E479E');
-  const gradEnd = escapeHtml(s.gradientEnd || '#D96497');
-  const gradAngle = Number(s.gradientAngle ?? 90);
-  const strokeW = Number(s.borderWidth ?? (kind === 'circle-ring' ? 6 : 0));
-  const strokeCol = escapeHtml(s.borderColor || '#3B1E66');
-  const strokeStyle = escapeHtml(s.borderStyle || 'solid');
+  const svgFillGradData = isGrad ? resolveSvgGradientData(fillResolved.gradientConfig) : null;
+
+  const borderInfo = resolveBorderCssProperties(
+    s,
+    '#3B1E66',
+    s.borderWidth ?? (kind === 'circle-ring' ? 6 : 0)
+  );
+  const strokeW = borderInfo.width;
+  const strokeCol = escapeHtml(borderInfo.color);
+  const strokeStyle = escapeHtml(borderInfo.borderStyle);
+  const outlineCss = borderInfo.outlineCss
+    ? `outline:${escapeHtml(borderInfo.outlineCss)};outline-offset:${borderInfo.outlineOffset}px;`
+    : '';
+  const hasGradientBorder =
+    s.borderFillType === 'gradient' && strokeW > 0 && Boolean(s.borderGradient?.stops?.length);
+  const borderGradData = hasGradientBorder
+    ? resolveSvgGradientData(resolveElementGradientConfig(s, 'border'))
+    : null;
+  const cssBorderOverlayObj = resolveBorderGradientOverlayStyle(s, rawRadius, strokeW);
+  const cssBorderOverlayHtml = cssBorderOverlayObj ? `<div style="${escapeHtml(styleObjToCssText(cssBorderOverlayObj))}"></div>` : '';
+
   const backdropCss = resolveBackdropCss(s);
   const backdropStyle = backdropCss ? `background:${escapeHtml(backdropCss)};` : '';
   const padPx = Number(s.padding ?? 0);
   const padStyle = padPx ? `padding:${padPx}px;` : '';
   const boxShadowCss = effects.boxShadow ? `box-shadow:${effects.boxShadow};` : '';
   const blurFilterCss = effects.layerBlurFilter ? `filter:${effects.layerBlurFilter};` : '';
-  const borderCss = strokeW ? `border:${strokeW}px ${strokeStyle} ${strokeCol};box-sizing:border-box;` : 'box-sizing:border-box;';
+  const borderCss = strokeW && !cssBorderOverlayObj ? `border:${strokeW}px ${strokeStyle} ${strokeCol};box-sizing:border-box;` : 'box-sizing:border-box;';
 
   if (kind === 'diagonal-stripes-teal' || kind === 'diagonal-stripes-gray') {
     const fallback = kind === 'diagonal-stripes-teal' ? '#B9E5E3' : '#CBD5E1';
@@ -679,7 +778,7 @@ function renderShapeHtml(el: DocumentElement, base: string): string {
     const patternBg = isNone
       ? ''
       : `background-image:repeating-linear-gradient(-38deg,${col} 0px,${col} ${w}px,transparent ${w}px,transparent ${gap}px);`;
-    return `<div style="${baseWithTransform}${backdropStyle}${padStyle}border-radius:${resolvedRadius};overflow:hidden;${borderCss}${boxShadowCss}${blurFilterCss}"><div style="width:100%;height:100%;${patternBg}"></div></div>`;
+    return `<div style="${baseWithTransform}${backdropStyle}${padStyle}border-radius:${resolvedRadius};overflow:hidden;${borderCss}${outlineCss}${boxShadowCss}${blurFilterCss}"><div style="width:100%;height:100%;${patternBg}"></div>${cssBorderOverlayHtml}</div>`;
   }
 
   if (kind === 'dot-grid') {
@@ -688,7 +787,7 @@ function renderShapeHtml(el: DocumentElement, base: string): string {
     const inner = isNone
       ? ''
       : `<svg width="100%" height="100%" style="display:block;"><defs><pattern id="${pid}" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.2" fill="${dotCol}"/></pattern></defs><rect width="100%" height="100%" fill="url(#${pid})"/></svg>`;
-    return `<div style="${baseWithTransform}${backdropStyle}${padStyle}border-radius:${resolvedRadius};overflow:hidden;${borderCss}${boxShadowCss}${blurFilterCss}">${inner}</div>`;
+    return `<div style="${baseWithTransform}${backdropStyle}${padStyle}border-radius:${resolvedRadius};overflow:hidden;${borderCss}${outlineCss}${boxShadowCss}${blurFilterCss}">${inner}${cssBorderOverlayHtml}</div>`;
   }
 
   if (kind === 'line' || el.type === 'divider') {
@@ -696,66 +795,171 @@ function renderShapeHtml(el: DocumentElement, base: string): string {
     if (strokeStyle !== 'solid') {
       return `<div style="${baseWithTransform}${blurFilterCss}display:flex;align-items:center;"><div style="width:100%;height:0;border-top:${Math.max(2, el.h || 2)}px ${strokeStyle} ${lineCol};${boxShadowCss}"></div></div>`;
     }
-    const bg = isGrad ? `linear-gradient(${gradAngle}deg,${gradStart},${gradEnd})` : lineCol;
+    const bg = isGrad ? escapeHtml(fillResolved.backgroundCss) : lineCol;
     return `<div style="${baseWithTransform}background:${bg};border-radius:${resolvedRadius};${boxShadowCss}${blurFilterCss}"></div>`;
   }
 
-  if (kind === 'rect' || kind === 'rectangle' || kind === 'rounded-rect' || kind === 'pill' || kind === 'circle' || kind === 'circle-ring') {
-    const bg = isNone
-      ? 'transparent'
-      : isGrad
-      ? escapeHtml(s.backgroundGradient || `linear-gradient(${gradAngle}deg,${gradStart},${gradEnd})`)
-      : fillCol;
+  if (
+    kind === 'rect' ||
+    kind === 'rectangle' ||
+    kind === 'rounded-rect' ||
+    kind === 'pill' ||
+    kind === 'circle' ||
+    kind === 'ellipse' ||
+    kind === 'circle-ring'
+  ) {
+    const bg =
+      isNone || isImage || isPattern
+        ? 'transparent'
+        : isGrad
+        ? escapeHtml(fillResolved.backgroundCss)
+        : fillCol;
     const effStroke = kind === 'circle-ring' ? Math.max(2, strokeW) : strokeW;
-    const border = effStroke ? `border:${effStroke}px ${strokeStyle} ${strokeCol};box-sizing:border-box;` : 'box-sizing:border-box;';
-    return `<div style="${baseWithTransform}background:${bg};${border}border-radius:${resolvedRadius};${boxShadowCss}${blurFilterCss}"></div>`;
+    const ringOverlayObj = resolveBorderGradientOverlayStyle(s, rawRadius, effStroke);
+    const ringOverlayHtml = ringOverlayObj ? `<div style="${escapeHtml(styleObjToCssText(ringOverlayObj))}"></div>` : '';
+    const border = effStroke && !ringOverlayObj ? `border:${effStroke}px ${strokeStyle} ${strokeCol};box-sizing:border-box;` : 'box-sizing:border-box;';
+    const clippedInner =
+      isImage || isPattern
+        ? `<div style="position:absolute;inset:0;border-radius:${resolvedRadius};overflow:hidden;pointer-events:none;">${
+            isPattern ? renderPatternFillHtmlInner(fillResolved.patternCss) : renderImageFillHtmlInner(fillResolved.imageFillData)
+          }</div>`
+        : '';
+    return `<div style="${baseWithTransform}background:${bg};${border}${outlineCss}border-radius:${resolvedRadius};${boxShadowCss}${blurFilterCss}">${clippedInner}${ringOverlayHtml}</div>`;
   }
 
   const gid = `sg_${escapeHtml(el.id)}`;
-  const svgFill = isNone ? 'none' : isGrad ? `url(#${gid})` : fillCol;
+  const bgid = `sbg_${escapeHtml(el.id)}`;
+  const cid = `sc_${escapeHtml(el.id)}`;
+  const dmid = `sdm_${escapeHtml(el.id)}`;
+  const omid = `som_${escapeHtml(el.id)}`;
+  const svgFill =
+    isNone || isImage || isPattern
+      ? 'none'
+      : isGrad
+      ? svgFillGradData?.kind === 'conic'
+        ? 'none'
+        : `url(#${gid})`
+      : fillCol;
   const dash = strokeStyle === 'dashed' ? '6 4' : strokeStyle === 'dotted' ? '2 3' : '';
-  const strokeAttrs = `stroke="${strokeW ? strokeCol : 'none'}" stroke-width="${strokeW}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linejoin="round" vector-effect="non-scaling-stroke"`;
+  const svgStrokePaint = strokeW
+    ? hasGradientBorder && borderGradData && borderGradData.kind !== 'conic'
+      ? `url(#${bgid})`
+      : hasGradientBorder
+      ? escapeHtml(borderGradData?.stops?.[0]?.color || strokeCol)
+      : strokeCol
+    : 'none';
+  const strokeAttrs = `stroke="${svgStrokePaint}" stroke-width="${strokeW}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linejoin="round" vector-effect="non-scaling-stroke"`;
   const svgFilterCss = effects.svgFilter ? `filter:${effects.svgFilter};` : '';
   const hasRadiusClip = Boolean(s.borderRadius && s.borderRadius !== '0px');
   const shouldClipBox = Boolean(backdropCss) || (hasRadiusClip && kind === 'ribbon-wave');
   const boxW = el.w || 120;
   const boxH = el.h || 120;
   const rVb = Math.min(24, (cornerPx / Math.max(24, Math.min(boxW, boxH))) * 100);
-  const svgClipStyle = shouldClipBox ? `display:block;overflow:hidden;border-radius:${resolvedRadius};` : 'display:block;overflow:visible;';
+  const svgClipStyle = shouldClipBox ? `display:block;position:relative;z-index:1;overflow:hidden;border-radius:${resolvedRadius};` : 'display:block;position:relative;z-index:1;overflow:visible;';
   const outerRadius = shouldClipBox ? `border-radius:${resolvedRadius};` : '';
   const outerOverflow = shouldClipBox ? 'overflow:hidden;' : 'overflow:visible;';
 
-  const renderPoly = (pts: Array<[number, number]>) =>
-    `<path d="${buildRoundedPolygonPath(pts, cornerPx, boxW, boxH)}" fill="${svgFill}" ${strokeAttrs}/>`;
-
-  let bodySvg = '';
-  if (kind === 'triangle') bodySvg = renderPoly([[50, 4], [96, 94], [4, 94]]);
-  else if (kind === 'diamond') bodySvg = renderPoly([[50, 4], [96, 50], [50, 96], [4, 50]]);
-  else if (kind === 'pentagon') bodySvg = renderPoly(svgShapePolygonPts(5));
-  else if (kind === 'hexagon') bodySvg = renderPoly(svgShapePolygonPts(6, 0));
-  else if (kind === 'star') bodySvg = renderPoly(svgStarPts(5, 47, 20));
-  else if (kind === 'seal-burst') bodySvg = renderPoly(svgStarPts(12, 47, 36));
-  else if (kind === 'arrow') bodySvg = renderPoly([[4, 34], [62, 34], [62, 12], [96, 50], [62, 88], [62, 66], [4, 66]]);
-  else if (kind === 'double-arrow') bodySvg = renderPoly([[4, 50], [28, 16], [28, 36], [72, 36], [72, 16], [96, 50], [72, 84], [72, 64], [28, 64], [28, 84]]);
-  else if (kind === 'chevron') bodySvg = renderPoly([[4, 10], [74, 10], [96, 50], [74, 90], [4, 90], [26, 50]]);
-  else if (kind === 'ribbon-wave') bodySvg = `<path d="M 0,18 Q 25,0 50,18 T 100,18 L 100,82 Q 75,100 50,82 T 0,82 Z" fill="${svgFill}" ${strokeAttrs}/>`;
+  let shapePathD = '';
+  const polyD = (pts: Array<[number, number]>) => buildRoundedPolygonPath(pts, cornerPx, boxW, boxH);
+  if (kind === 'triangle') shapePathD = polyD([[50, 4], [96, 94], [4, 94]]);
+  else if (kind === 'diamond') shapePathD = polyD([[50, 4], [96, 50], [50, 96], [4, 50]]);
+  else if (kind === 'pentagon') shapePathD = polyD(svgShapePolygonPts(5));
+  else if (kind === 'hexagon') shapePathD = polyD(svgShapePolygonPts(6, 0));
+  else if (kind === 'octagon') shapePathD = polyD(svgShapePolygonPts(8, -67.5));
+  else if (kind === 'star') shapePathD = polyD(svgStarPts(5, 47, 20));
+  else if (kind === 'seal-burst') shapePathD = polyD(svgStarPts(12, 47, 36));
+  else if (kind === 'badge-shield') {
+    shapePathD = 'M 10,10 C 26,10 38,4 50,4 C 62,4 74,10 90,10 C 90,34 90,54 88,54 C 84,74 68,88 50,96 C 32,88 16,74 12,54 C 10,34 10,34 10,10 Z';
+  } else if (kind === 'banner-ribbon') {
+    shapePathD = polyD([[2, 16], [98, 16], [88, 50], [98, 84], [2, 84], [12, 50]]);
+  } else if (kind === 'arrow') shapePathD = polyD([[4, 34], [62, 34], [62, 12], [96, 50], [62, 88], [62, 66], [4, 66]]);
+  else if (kind === 'double-arrow') shapePathD = polyD([[4, 50], [28, 16], [28, 36], [72, 36], [72, 16], [96, 50], [72, 84], [72, 64], [28, 64], [28, 84]]);
+  else if (kind === 'chevron') shapePathD = polyD([[4, 10], [74, 10], [96, 50], [74, 90], [4, 90], [26, 50]]);
+  else if (kind === 'curved-line') shapePathD = 'M 4,78 C 28,16 36,50 50,50 C 64,50 72,84 96,22';
+  else if (kind === 'elbow-connector') shapePathD = 'M 4,20 L 50,20 L 50,80 L 96,80';
+  else if (kind === 'ribbon-wave') shapePathD = 'M 0,18 Q 25,0 50,18 T 100,18 L 100,82 Q 75,100 50,82 T 0,82 Z';
   else if (kind === 'arch') {
     const c = Math.min(18, rVb);
-    const d = c > 0.5
+    shapePathD = c > 0.5
       ? `M 4,${(96 - c).toFixed(2)} L 4,50 A 46,46 0 0 1 96,50 L 96,${(96 - c).toFixed(2)} Q 96,96 ${(96 - c).toFixed(2)},96 L ${(4 + c).toFixed(2)},96 Q 4,96 4,${(96 - c).toFixed(2)} Z`
       : 'M 4,96 L 4,50 A 46,46 0 0 1 96,50 L 96,96 Z';
-    bodySvg = `<path d="${d}" fill="${svgFill}" ${strokeAttrs}/>`;
-  } else if (kind === 'corner-bracket') {
-    const col = strokeW ? strokeCol : fillCol === 'none' ? '#6E479E' : fillCol;
-    const c = Math.min(18, rVb);
-    bodySvg = `<g fill="none" stroke="${col}" stroke-width="${Math.max(4, strokeW || 5)}" stroke-linecap="${c > 0.5 ? 'round' : 'square'}" stroke-linejoin="${c > 0.5 ? 'round' : 'miter'}" ${dash ? `stroke-dasharray="${dash}"` : ''}><path d="${c > 0.5 ? `M 4,28 L 4,${4 + c} Q 4,4 ${4 + c},4 L 28,4` : 'M 4,28 L 4,4 L 28,4'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 72,4 L ${96 - c},4 Q 96,4 96,${4 + c} L 96,28` : 'M 72,4 L 96,4 L 96,28'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 4,72 L 4,${96 - c} Q 4,96 ${4 + c},96 L 28,96` : 'M 4,72 L 4,96 L 28,96'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 72,96 L ${96 - c},96 Q 96,96 96,${96 - c} L 96,72` : 'M 72,96 L 96,96 L 96,72'}" vector-effect="non-scaling-stroke"/></g>`;
   } else if (kind === 'callout-bubble') {
-    bodySvg = renderPoly([[4, 8], [96, 8], [96, 78], [42, 78], [22, 96], [26, 78], [4, 78]]);
-  } else {
-    bodySvg = `<rect x="0" y="0" width="100" height="100" fill="${svgFill}" ${strokeAttrs}/>`;
+    shapePathD = polyD([[4, 8], [96, 8], [96, 78], [42, 78], [22, 96], [26, 78], [4, 78]]);
+  } else if (kind === 'blob-organic') {
+    shapePathD = 'M 52,6 C 76,7 95,20 94,42 C 93,64 84,84 64,92 C 42,98 28,94 14,78 C 4,62 5,44 16,28 C 30,10 30,5 52,6 Z';
+  } else if (kind === 'blob-pebble') {
+    shapePathD = 'M 48,8 C 72,8 94,22 94,46 C 94,72 78,94 54,92 C 26,90 8,78 6,52 C 8,22 24,8 48,8 Z';
+  } else if (kind === 'blob-splash') {
+    shapePathD = 'M 50,6 C 66,6 76,10 84,22 C 96,32 98,48 90,62 C 82,78 74,92 58,94 C 42,96 28,94 16,80 C 6,66 4,50 12,36 C 22,16 34,6 50,6 Z';
+  } else if (kind === 'custom' && el.customPath) {
+    shapePathD = buildCustomSvgPathD(el.customPath);
   }
 
-  return `<div style="${baseWithTransform}${backdropStyle}${padStyle}${outerRadius}${outerOverflow}box-sizing:border-box;${svgFilterCss}"><svg viewBox="0 0 100 100" preserveAspectRatio="none" width="100%" height="100%" style="${svgClipStyle}"><defs><linearGradient id="${gid}" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="${gradStart}"/><stop offset="100%" stop-color="${gradEnd}"/></linearGradient></defs>${bodySvg}</svg></div>`;
+  const isCustomOpen =
+    kind === 'curved-line' ||
+    kind === 'elbow-connector' ||
+    (kind === 'custom' && el.customPath && !el.customPath.closed);
+  const useConicClipDiv = !isNone && isGrad && svgFillGradData?.kind === 'conic' && !isCustomOpen && Boolean(shapePathD);
+  const useHtmlUnderlayClip = !isCustomOpen && Boolean(shapePathD) && (useConicClipDiv || isImage || isPattern);
+  const isDoubleBorder = strokeStyle === 'double' && strokeW > 0 && Boolean(shapePathD);
+  const hasOutline = borderInfo.outlineWidth > 0 && Boolean(shapePathD) && !isCustomOpen;
+
+  let bodySvg = '';
+  if (hasOutline) {
+    bodySvg += `<path d="${shapePathD}" fill="none" stroke="${escapeHtml(borderInfo.outlineColor)}" stroke-width="${strokeW + (Math.max(0, borderInfo.outlineOffset) + borderInfo.outlineWidth) * 2}" stroke-linejoin="round" vector-effect="non-scaling-stroke" mask="url(#${omid})"/>`;
+  }
+  if (kind === 'corner-bracket') {
+    const bracketStroke = strokeW
+      ? svgStrokePaint
+      : isGrad && svgFillGradData?.kind !== 'conic'
+      ? `url(#${gid})`
+      : fillCol === 'none'
+      ? '#6E479E'
+      : fillCol;
+    const c = Math.min(18, rVb);
+    bodySvg += `<g fill="none" stroke="${bracketStroke}" stroke-width="${Math.max(4, strokeW || 5)}" stroke-linecap="${c > 0.5 ? 'round' : 'square'}" stroke-linejoin="${c > 0.5 ? 'round' : 'miter'}" ${dash ? `stroke-dasharray="${dash}"` : ''}><path d="${c > 0.5 ? `M 4,28 L 4,${4 + c} Q 4,4 ${4 + c},4 L 28,4` : 'M 4,28 L 4,4 L 28,4'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 72,4 L ${96 - c},4 Q 96,4 96,${4 + c} L 96,28` : 'M 72,4 L 96,4 L 96,28'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 4,72 L 4,${96 - c} Q 4,96 ${4 + c},96 L 28,96` : 'M 4,72 L 4,96 L 28,96'}" vector-effect="non-scaling-stroke"/><path d="${c > 0.5 ? `M 72,96 L ${96 - c},96 Q 96,96 96,${96 - c} L 96,72` : 'M 72,96 L 96,96 L 96,72'}" vector-effect="non-scaling-stroke"/></g>`;
+  } else if (isCustomOpen && shapePathD) {
+    const openCol = hasGradientBorder && borderGradData && borderGradData.kind !== 'conic'
+      ? `url(#${bgid})`
+      : isGrad && svgFillGradData?.kind !== 'conic'
+      ? `url(#${gid})`
+      : strokeW
+      ? strokeCol
+      : fillCol !== 'transparent'
+      ? fillCol
+      : '#6E479E';
+    bodySvg += `<path d="${shapePathD}" fill="none" stroke="${openCol}" stroke-width="${Math.max(2, strokeW || 2.5)}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" ${isDoubleBorder ? `mask="url(#${dmid})"` : ''}/>`;
+  } else if (shapePathD) {
+    if (isDoubleBorder) {
+      bodySvg += `<path d="${shapePathD}" fill="${svgFill}" stroke="none" stroke-width="0"/>`;
+      bodySvg += `<path d="${shapePathD}" fill="none" stroke="${svgStrokePaint}" stroke-width="${Math.max(3, strokeW)}" stroke-linejoin="round" vector-effect="non-scaling-stroke" mask="url(#${dmid})"/>`;
+    } else {
+      bodySvg += `<path d="${shapePathD}" fill="${svgFill}" ${strokeAttrs}/>`;
+    }
+  } else if (kind !== 'custom') {
+    bodySvg += `<rect x="0" y="0" width="100" height="100" fill="${svgFill}" ${strokeAttrs}/>`;
+  }
+
+  const gradDefsHtml = [
+    buildSvgGradientDefMarkup(gid, svgFillGradData),
+    buildSvgGradientDefMarkup(bgid, borderGradData),
+    useHtmlUnderlayClip ? `<clipPath id="${cid}" clipPathUnits="objectBoundingBox"><path d="${shapePathD}" transform="scale(0.01, 0.01)"/></clipPath>` : '',
+    isDoubleBorder
+      ? `<mask id="${dmid}" maskUnits="userSpaceOnUse" x="-30" y="-30" width="160" height="160"><rect x="-30" y="-30" width="160" height="160" fill="black"/><path d="${shapePathD}" fill="none" stroke="white" stroke-width="${Math.max(3, strokeW)}" stroke-linejoin="round" vector-effect="non-scaling-stroke"/><path d="${shapePathD}" fill="none" stroke="black" stroke-width="${Math.max(1.2, Math.max(3, strokeW) * 0.36)}" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></mask>`
+      : '',
+    hasOutline
+      ? `<mask id="${omid}" maskUnits="userSpaceOnUse" x="-40" y="-40" width="180" height="180"><rect x="-40" y="-40" width="180" height="180" fill="black"/><path d="${shapePathD}" fill="none" stroke="white" stroke-width="${strokeW + (Math.max(0, borderInfo.outlineOffset) + borderInfo.outlineWidth) * 2}" stroke-linejoin="round" vector-effect="non-scaling-stroke"/><path d="${shapePathD}" fill="black" stroke="black" stroke-width="${strokeW + Math.max(0, borderInfo.outlineOffset) * 2}" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></mask>`
+      : '',
+  ].join('');
+  const clippedUnderlayHtml = useHtmlUnderlayClip
+    ? `<div style="position:absolute;inset:${padPx ? `${padPx}px` : '0'};${
+        useConicClipDiv ? `background:${escapeHtml(buildCssGradient(fillResolved.gradientConfig))};` : ''
+      }clip-path:url(#${cid});-webkit-clip-path:url(#${cid});overflow:hidden;pointer-events:none;">${
+        isPattern ? renderPatternFillHtmlInner(fillResolved.patternCss) : isImage ? renderImageFillHtmlInner(fillResolved.imageFillData) : ''
+      }</div>`
+    : '';
+
+  return `<div style="${baseWithTransform}${backdropStyle}${padStyle}${outerRadius}${outerOverflow}box-sizing:border-box;${svgFilterCss}">${clippedUnderlayHtml}<svg viewBox="0 0 100 100" preserveAspectRatio="none" width="100%" height="100%" style="${svgClipStyle}"><defs>${gradDefsHtml}</defs>${bodySvg}</svg></div>`;
 }
 
 function renderElementHtml(el: DocumentElement): string {
@@ -779,24 +983,31 @@ function renderElementHtml(el: DocumentElement): string {
     const content = sanitizeHtmlFragment(rawHtml);
     const fill = resolveFillCss(s, 'transparent');
     const bg = fill.isNone ? 'background:transparent;' : `background:${escapeHtml(fill.backgroundCss)};`;
+    const rawRad = s.borderRadius || '0px';
     const rad = s.borderRadius ? `border-radius:${escapeHtml(s.borderRadius)};` : '';
     const padPx = Number(s.padding ?? 4);
     const pad = `padding:${padPx}px;`;
-    const bdr = s.borderWidth ? `border:${s.borderWidth}px ${escapeHtml(s.borderStyle || 'solid')} ${escapeHtml(s.borderColor || '#CBD5E1')};` : '';
+    const bProps = resolveBorderCssProperties(s, '#CBD5E1', s.borderWidth);
+    const borderOverlayObj = resolveBorderGradientOverlayStyle(s, rawRad, bProps.width);
+    const borderOverlayHtml = borderOverlayObj ? `<div style="${escapeHtml(styleObjToCssText(borderOverlayObj))}"></div>` : '';
+    const bdr = bProps.width && !borderOverlayObj ? `border:${bProps.width}px ${escapeHtml(bProps.borderStyle)} ${escapeHtml(bProps.color)};` : '';
+    const outCss = bProps.outlineCss ? `outline:${escapeHtml(bProps.outlineCss)};outline-offset:${bProps.outlineOffset}px;` : '';
     const fontStyle = s.fontStyle && s.fontStyle !== 'normal' ? `font-style:${escapeHtml(s.fontStyle)};` : '';
     const textDeco = s.textDecoration && s.textDecoration !== 'none' ? `text-decoration:${escapeHtml(s.textDecoration)};` : '';
     const textTrans = s.textTransform && s.textTransform !== 'none' ? `text-transform:${escapeHtml(s.textTransform)};` : '';
     const letterSp = s.letterSpacing ? `letter-spacing:${Number(s.letterSpacing)}px;` : '';
+    const textGradStyle = resolveTextGradientStyle(s);
+    const textGradCss = textGradStyle ? escapeHtml(styleObjToCssText(textGradStyle)) : '';
     const justify =
       s.verticalAlign === 'middle'
         ? 'center'
         : s.verticalAlign === 'bottom'
         ? 'flex-end'
         : 'flex-start';
-    return `<div style="${base}${bg}${rad}${pad}${bdr}${boxShadowCss}${blurFilterCss}${op}${blend}box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;justify-content:${justify};font-family:${s.fontFamily || "'DM Sans', 'Noto Sans Devanagari', sans-serif"};font-size:${s.fontSize || 13}px;font-weight:${s.fontWeight || '400'};${fontStyle}${textDeco}${textTrans}${letterSp}color:${s.color || '#1e293b'};text-align:${s.textAlign || 'left'};line-height:${s.lineHeight ?? 1.5};"><div class="doc-editable-rich" style="width:100%;">${content}</div></div>`;
+    return `<div style="${base}${bg}${rad}${pad}${bdr}${outCss}${boxShadowCss}${blurFilterCss}${op}${blend}box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;justify-content:${justify};font-family:${s.fontFamily || "'DM Sans', 'Noto Sans Devanagari', sans-serif"};font-size:${s.fontSize || 13}px;font-weight:${s.fontWeight || '400'};${fontStyle}${textDeco}${textTrans}${letterSp}color:${s.color || '#1e293b'};text-align:${s.textAlign || 'left'};line-height:${s.lineHeight ?? 1.5};"><div class="doc-editable-rich" style="width:100%;${textGradCss}">${content}</div>${borderOverlayHtml}</div>`;
   }
   if (el.type === 'stat-cards' && el.cards) {
-    const hasCustomFill = Boolean(s.fillType || s.backgroundColor || s.backgroundGradient);
+    const hasCustomFill = Boolean(s.fillType || s.backgroundColor || s.backgroundGradient || s.gradientConfig?.stops?.length);
     const ribbonFill = resolveFillCss(s, '#8B5BB0');
     const ribbonBg = !hasCustomFill
       ? 'linear-gradient(90deg,#8B5BB0 0%,#D96497 55%,#8D5DB2 100%)'
@@ -804,9 +1015,12 @@ function renderElementHtml(el: DocumentElement): string {
       ? 'transparent'
       : escapeHtml(ribbonFill.backgroundCss);
     const ribbonRadius =
-      s.borderRadius !== undefined && s.borderRadius !== '' ? escapeHtml(s.borderRadius) : '34px';
-    const ribbonBorder = s.borderWidth
-      ? `border:${Number(s.borderWidth)}px ${escapeHtml(s.borderStyle || 'solid')} ${escapeHtml(s.borderColor || '#9E82C4')};box-sizing:border-box;`
+      s.borderRadius !== undefined && s.borderRadius !== '' ? String(s.borderRadius) : '34px';
+    const bProps = resolveBorderCssProperties(s, '#9E82C4', s.borderWidth);
+    const ribbonOverlayObj = resolveBorderGradientOverlayStyle(s, ribbonRadius, bProps.width);
+    const ribbonOverlayHtml = ribbonOverlayObj ? `<div style="${escapeHtml(styleObjToCssText(ribbonOverlayObj))}"></div>` : '';
+    const ribbonBorder = bProps.width && !ribbonOverlayObj
+      ? `border:${bProps.width}px ${escapeHtml(bProps.borderStyle)} ${escapeHtml(bProps.color)};box-sizing:border-box;`
       : '';
     const cards = el.cards
       .map(
@@ -814,7 +1028,7 @@ function renderElementHtml(el: DocumentElement): string {
           `<div style="flex:1;background:#fff;border:1.5px solid #9e82c4;border-radius:16px;padding:12px 8px;text-align:center;"><div style="font-size:12px;color:#334155;">${escapeHtml(c.label)}</div><div style="font-size:22px;font-weight:700;color:#1e293b;margin-top:4px;">${escapeHtml(c.value)}</div></div>`
       )
       .join('');
-    return `<div style="${base}${op}${blend}${blurFilterCss}display:flex;align-items:center;"><div style="position:absolute;inset:14px 4px;border-radius:${ribbonRadius};background:${ribbonBg};${ribbonBorder}opacity:0.92;${boxShadowCss}"></div><div style="position:relative;z-index:2;width:100%;display:flex;gap:12px;padding:0 14px;">${cards}</div></div>`;
+    return `<div style="${base}${op}${blend}${blurFilterCss}display:flex;align-items:center;"><div style="position:absolute;inset:14px 4px;border-radius:${escapeHtml(ribbonRadius)};background:${ribbonBg};${ribbonBorder}opacity:0.92;${boxShadowCss}">${ribbonOverlayHtml}</div><div style="position:relative;z-index:2;width:100%;display:flex;gap:12px;padding:0 14px;">${cards}</div></div>`;
   }
   if (el.type === 'table' && el.rows) {
     const rad = s.borderRadius ? `border-radius:${escapeHtml(s.borderRadius)};overflow:hidden;` : '';
@@ -832,26 +1046,24 @@ function renderElementHtml(el: DocumentElement): string {
     return `<div style="${base}${rad}${boxShadowCss}${blurFilterCss}${op}${blend}"><table style="width:100%;border-collapse:collapse;font-size:${s.fontSize || 12}px;">${rows}</table></div>`;
   }
   if (el.type === 'image' || el.type === 'logo-card') {
-    let imgSrc = el.src || '';
-    if (imgSrc.startsWith('/api/assets/')) {
-      const assetId = imgSrc.split('/')[3];
-      const found = db.assets.find((a) => a.id === assetId);
-      if (found?.dataUrl) imgSrc = found.dataUrl;
-    }
+    const imgSrc = resolveExportAssetSrc(el.src || '');
     if (imgSrc.startsWith('data:image/') || imgSrc.startsWith('http://') || imgSrc.startsWith('https://')) {
       const isLogoCard = el.type === 'logo-card';
       const fill = resolveFillCss(s, isLogoCard ? '#FFFFFF' : 'transparent');
       const bgCss = fill.isNone ? 'transparent' : escapeHtml(fill.backgroundCss);
-      const bw = Number(s.borderWidth ?? (isLogoCard ? 1.5 : 0));
-      const bc = escapeHtml(s.borderColor || (isLogoCard ? '#9E82C4' : '#CBD5E1'));
-      const bs = escapeHtml(s.borderStyle || 'solid');
+      const bProps = resolveBorderCssProperties(s, isLogoCard ? '#9E82C4' : '#CBD5E1', s.borderWidth ?? (isLogoCard ? 1.5 : 0));
+      const bw = bProps.width;
       const pad = Number(s.padding ?? (isLogoCard ? 8 : 0));
-      const rad = escapeHtml(s.borderRadius || (isLogoCard ? '10px' : '0px'));
+      const rawRad = s.borderRadius || (isLogoCard ? '10px' : '0px');
+      const rad = escapeHtml(rawRad);
       const fit = escapeHtml(s.objectFit || 'contain');
-      const borderCss = bw > 0 ? `border:${bw}px ${bs} ${bc};` : '';
+      const cardOverlayObj = resolveBorderGradientOverlayStyle(s, rawRad, bw);
+      const cardOverlayHtml = cardOverlayObj ? `<div style="${escapeHtml(styleObjToCssText(cardOverlayObj))}"></div>` : '';
+      const borderCss = bw > 0 && !cardOverlayObj ? `border:${bw}px ${escapeHtml(bProps.borderStyle)} ${escapeHtml(bProps.color)};` : '';
+      const outCss = bProps.outlineCss ? `outline:${escapeHtml(bProps.outlineCss)};outline-offset:${bProps.outlineOffset}px;` : '';
       const padCss = pad > 0 ? `padding:${pad}px;` : '';
       const shadowCss = boxShadowCss || (isLogoCard ? 'box-shadow:0 2px 8px rgba(102,69,149,0.08);' : '');
-      return `<div style="${base}${op}${blend}${shadowCss}${blurFilterCss}display:flex;align-items:center;justify-content:center;overflow:hidden;box-sizing:border-box;background:${bgCss};${borderCss}border-radius:${rad};${padCss}"><img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(el.alt || 'Asset')}" style="width:100%;height:100%;object-fit:${fit};display:block;" /></div>`;
+      return `<div style="${base}${op}${blend}${shadowCss}${blurFilterCss}display:flex;align-items:center;justify-content:center;overflow:hidden;box-sizing:border-box;background:${bgCss};${borderCss}${outCss}border-radius:${rad};${padCss}"><img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(el.alt || 'Asset')}" style="width:100%;height:100%;object-fit:${fit};display:block;" />${cardOverlayHtml}</div>`;
     }
     return '';
   }
@@ -2060,6 +2272,9 @@ async function startServer() {
       autosaveIntervalMs: typeof body.autosaveIntervalMs === 'number' ? Math.max(800, Math.min(30000, body.autosaveIntervalMs)) : db.settings.autosaveIntervalMs,
       pdfDpi: typeof body.pdfDpi === 'number' ? Math.max(96, Math.min(600, body.pdfDpi)) : db.settings.pdfDpi,
       enableAuditLogging: typeof body.enableAuditLogging === 'boolean' ? body.enableAuditLogging : db.settings.enableAuditLogging,
+      customGradientPresets: Array.isArray(body.customGradientPresets)
+        ? body.customGradientPresets.slice(0, 40)
+        : db.settings.customGradientPresets || [],
       updatedAt: new Date().toISOString(),
     };
     appendAudit('settings', 'portal_settings', 'update', {}, req);

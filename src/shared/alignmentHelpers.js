@@ -180,7 +180,13 @@ function getContainerLabel(el) {
   return el.type || 'Container';
 }
 
-export function resolveAlignmentContext(elements = [], selectedIds = [], pageWidth = 794, pageHeight = 1123) {
+export function resolveAlignmentContext(
+  elements = [],
+  selectedIds = [],
+  pageWidth = 794,
+  pageHeight = 1123,
+  alignTarget = 'auto'
+) {
   const idSet = new Set((selectedIds || []).filter(Boolean));
   const selectedElements = (elements || []).filter((el) => idSet.has(el.id) && !el.hidden);
   const fullHierarchy = buildElementHierarchy(elements);
@@ -188,6 +194,7 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
   if (selectedElements.length === 0) {
     return {
       mode: 'page',
+      canTogglePageTarget: false,
       containerElement: null,
       containerRect: { x: 0, y: 0, w: pageWidth, h: pageHeight },
       directTargets: [],
@@ -199,13 +206,16 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
   if (selectedElements.length === 1) {
     const sel = selectedElements[0];
     const directChildren = fullHierarchy.childrenByParentId.get(sel.id) || [];
-    if (directChildren.length > 0 && isContainerElement(sel, elements)) {
+    const hasContainerChildren = directChildren.length > 0 && isContainerElement(sel, elements);
+
+    if (hasContainerChildren && alignTarget !== 'page') {
       const descendantIdsByTarget = new Map();
       for (const child of directChildren) {
         descendantIdsByTarget.set(child.id, fullHierarchy.getDescendantIds(child.id));
       }
       return {
         mode: 'container',
+        canTogglePageTarget: true,
         containerElement: sel,
         containerRect: getContainerContentRect(sel),
         directTargets: directChildren,
@@ -214,12 +224,14 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
       };
     }
 
+    const subtreeIds = hasContainerChildren ? fullHierarchy.getDescendantIds(sel.id) : new Set();
     return {
       mode: 'page',
-      containerElement: null,
+      canTogglePageTarget: hasContainerChildren,
+      containerElement: hasContainerChildren ? sel : null,
       containerRect: { x: 0, y: 0, w: pageWidth, h: pageHeight },
       directTargets: [sel],
-      descendantIdsByTarget: new Map([[sel.id, new Set()]]),
+      descendantIdsByTarget: new Map([[sel.id, subtreeIds]]),
       containerLabel: 'Page',
     };
   }
@@ -231,7 +243,8 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
   if (roots.length === 1) {
     const root = roots[0];
     const directChildren = selHierarchy.childrenByParentId.get(root.id) || [];
-    if (directChildren.length > 0 && isContainerElement(root, selectedElements)) {
+    const hasContainerChildren = directChildren.length > 0 && isContainerElement(root, selectedElements);
+    if (hasContainerChildren && alignTarget !== 'page') {
       const distinctGroupIds = Array.from(
         new Set(selectedElements.map((e) => e.groupId).filter(Boolean))
       );
@@ -249,11 +262,23 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
 
       return {
         mode: 'container',
+        canTogglePageTarget: true,
         containerElement: root,
         containerRect: getContainerContentRect(root),
         directTargets: directChildren,
         descendantIdsByTarget,
         containerLabel: getContainerLabel(root),
+      };
+    }
+    if (hasContainerChildren && alignTarget === 'page') {
+      return {
+        mode: 'page',
+        canTogglePageTarget: true,
+        containerElement: root,
+        containerRect: { x: 0, y: 0, w: pageWidth, h: pageHeight },
+        directTargets: selectedElements,
+        descendantIdsByTarget: new Map(selectedElements.map((el) => [el.id, new Set()])),
+        containerLabel: 'Page',
       };
     }
   }
@@ -274,6 +299,7 @@ export function resolveAlignmentContext(elements = [], selectedIds = [], pageWid
 
   return {
     mode: 'page',
+    canTogglePageTarget: false,
     containerElement: null,
     containerRect: { x: 0, y: 0, w: pageWidth, h: pageHeight },
     commonParent,
@@ -369,9 +395,10 @@ export function computeAlignedElementMoves(
   selectedIds = [],
   alignment,
   pageWidth = 794,
-  pageHeight = 1123
+  pageHeight = 1123,
+  alignTarget = 'auto'
 ) {
-  const ctx = resolveAlignmentContext(elements, selectedIds, pageWidth, pageHeight);
+  const ctx = resolveAlignmentContext(elements, selectedIds, pageWidth, pageHeight, alignTarget);
   const movableTargets = ctx.directTargets.filter((el) => !el.locked);
   if (movableTargets.length === 0) return [];
 

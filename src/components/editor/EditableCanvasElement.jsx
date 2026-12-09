@@ -1,11 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Lock, Move, RotateCw } from 'lucide-react';
-import { resolveEffectsCss, resolveFillCss } from '../../shared/styleHelpers';
+import {
+  resolveBorderCssProperties,
+  resolveBorderGradientOverlayStyle,
+  resolveEffectsCss,
+  resolveFillCss,
+  resolveTextGradientStyle,
+} from '../../shared/styleHelpers';
 import {
   StaticElementVisual,
   resolveElementRichHtml,
   sanitizeRichHtml,
 } from '../renderer/DocumentPageRenderer';
+import VectorPointEditor from './VectorPointEditor';
 
 function rgbToHex(colorStr) {
   if (!colorStr) return null;
@@ -171,11 +178,16 @@ export default function EditableCanvasElement({
   isSelected,
   isMultiSelected = false,
   isEditingTextProp = false,
+  isEditingPointsProp = false,
+  pointToolMode = 'edit',
+  selectedPointIds = [],
+  selectedSegmentIndex = null,
   zoom,
   gridSnap = 4,
   snapEnabled = true,
   allElements = [],
   selectedElements = [],
+  userGuides = [],
   pageDims = { w: 794, h: 1123 },
   disabledInteraction = false,
   onSelect,
@@ -185,9 +197,16 @@ export default function EditableCanvasElement({
   onSnapGuidesChange,
   onEditingTextChange,
   onSelectionStateChange,
+  onEditingPointsChange,
+  onPointSelectionChange,
+  onContextMenuElement,
+  onDropImageOnShape,
+  onRequestReshapeElement,
 }) {
   const [localEditingText, setLocalEditingText] = useState(false);
+  const [localEditingPoints, setLocalEditingPoints] = useState(false);
   const [rotatingAngle, setRotatingAngle] = useState(null);
+  const [dragOverImage, setDragOverImage] = useState(false);
   const textRef = useRef(null);
   const elRef = useRef(null);
   const interactionRef = useRef(null);
@@ -199,6 +218,10 @@ export default function EditableCanvasElement({
 
   const isTextLike = element.type === 'text' || element.type === 'header' || element.type === 'footer';
   const isEditingText = isTextLike && (isEditingTextProp || localEditingText);
+  const isCustomShape =
+    element.shapeKind === 'custom' && Boolean(element.customPath?.nodes?.length);
+  const isEditingPoints =
+    isCustomShape && !element.locked && (isEditingPointsProp || localEditingPoints);
   const isLine = element.type === 'divider' || element.shapeKind === 'line';
 
   const emitSelectionState = () => {
@@ -488,7 +511,17 @@ export default function EditableCanvasElement({
       setLocalEditingText(false);
       onEditingTextChange?.(elementRef.current.id, false, null);
     }
-  }, [isSelected]);
+    if ((!isSelected || !isCustomShape) && localEditingPoints) {
+      setLocalEditingPoints(false);
+      onEditingPointsChange?.(elementRef.current.id, false);
+    }
+  }, [isSelected, isCustomShape]);
+
+  useEffect(() => {
+    if (!isEditingPointsProp && localEditingPoints && !isSelected) {
+      setLocalEditingPoints(false);
+    }
+  }, [isEditingPointsProp, isSelected, localEditingPoints]);
 
   useEffect(() => {
     if (!isEditingText) return;
@@ -570,6 +603,11 @@ export default function EditableCanvasElement({
       { pos: pageDims.h, type: 'page-edge' },
     ];
 
+    for (const guide of userGuides || []) {
+      if (guide?.axis === 'x') xTargets.push({ pos: Number(guide.position), type: 'guide' });
+      else if (guide?.axis === 'y') yTargets.push({ pos: Number(guide.position), type: 'guide' });
+    }
+
     for (const other of allElements) {
       if (excludedIds.has(other.id)) continue;
       xTargets.push({ pos: other.x }, { pos: other.x + other.w / 2 }, { pos: other.x + other.w });
@@ -613,10 +651,12 @@ export default function EditableCanvasElement({
 
   const startDrag = (e) => {
     if (disabledInteraction) return;
-    if (isEditingText) return;
+    if (isEditingText || isEditingPoints) return;
+    if (e.button === 2) return;
     e.stopPropagation();
 
-    if (e.shiftKey) {
+    const isAdditive = Boolean(e.shiftKey || e.ctrlKey || e.metaKey);
+    if (isAdditive) {
       onSelect(element.id, { shiftKey: true, altKey: e.altKey });
       return;
     }
@@ -815,6 +855,10 @@ export default function EditableCanvasElement({
   const rot = s.rotation ? `rotate(${s.rotation}deg)` : undefined;
   const textEffects = resolveEffectsCss(s);
   const textFill = resolveFillCss(s, 'transparent');
+  const textGradStyle = resolveTextGradientStyle(s);
+  const editBorderRadius = s.borderRadius || '0px';
+  const editBorderProps = resolveBorderCssProperties(s, '#CBD5E1', s.borderWidth);
+  const editBorderOverlay = resolveBorderGradientOverlayStyle(s, editBorderRadius, editBorderProps.width);
   const textJustify =
     s.verticalAlign === 'middle'
       ? 'center'
@@ -837,16 +881,65 @@ export default function EditableCanvasElement({
     { dir: 'e', style: { top: '50%', right: -4, transform: 'translateY(-50%)', width: 6, height: 12, cursor: 'ew-resize' } },
   ];
 
+  const acceptsImageDrop = element.type === 'shape' && !element.locked;
+
   return (
     <div
       ref={elRef}
       onPointerDown={startDrag}
+      onContextMenu={(e) => {
+        if (disabledInteraction) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isSelected) {
+          onSelect(element.id, { shiftKey: false, altKey: e.altKey });
+        }
+        onContextMenuElement?.(e, element);
+      }}
+      onDragOver={(e) => {
+        if (!acceptsImageDrop) return;
+        const types = Array.from(e.dataTransfer?.types || []);
+        if (types.includes('Files') || types.includes('application/x-patrika-asset-url')) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverImage(true);
+        }
+      }}
+      onDragLeave={() => {
+        if (dragOverImage) setDragOverImage(false);
+      }}
+      onDrop={(e) => {
+        if (!acceptsImageDrop) return;
+        const assetUrl = e.dataTransfer?.getData('application/x-patrika-asset-url');
+        const file = e.dataTransfer?.files?.[0];
+        if (assetUrl || (file && file.type.startsWith('image/'))) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverImage(false);
+          onDropImageOnShape?.(element.id, { file, assetUrl });
+        } else {
+          setDragOverImage(false);
+        }
+      }}
       onDoubleClick={(e) => {
         if (disabledInteraction) return;
+        if (element.groupId && isMultiSelected && !element.locked) {
+          e.stopPropagation();
+          onSelect(element.id, { isolate: true });
+          return;
+        }
         if (isTextLike && !element.locked) {
           e.stopPropagation();
           onSelect(element.id, { isolate: true });
           setLocalEditingText(true);
+        } else if (isCustomShape && !element.locked) {
+          e.stopPropagation();
+          onSelect(element.id, { isolate: true });
+          setLocalEditingPoints(true);
+          onEditingPointsChange?.(element.id, true);
+        } else if (element.type === 'shape' && !element.locked && onRequestReshapeElement) {
+          e.stopPropagation();
+          onRequestReshapeElement(element.id);
         } else if (element.groupId && !element.locked) {
           e.stopPropagation();
           onSelect(element.id, { isolate: true });
@@ -863,13 +956,19 @@ export default function EditableCanvasElement({
         opacity: element.hidden ? 0.25 : 1,
         cursor: disabledInteraction
           ? 'crosshair'
+          : isEditingPoints
+          ? 'default'
           : isEditingText
           ? 'text'
           : element.locked
           ? 'not-allowed'
           : 'move',
-        outline: isEditingText
+        outline: dragOverImage
+          ? '2.5px dashed #10B981'
+          : isEditingText
           ? '2px dashed #5B3B8C'
+          : isEditingPoints
+          ? '1.5px dashed #5B3B8C'
           : isSelected
           ? element.locked
             ? '1.5px dashed #DC2626'
@@ -885,6 +984,33 @@ export default function EditableCanvasElement({
       }}
       className="group hover:outline-purple-300"
     >
+      {dragOverImage && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            backgroundColor: 'rgba(16, 185, 129, 0.16)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 140,
+            pointerEvents: 'none',
+          }}
+        >
+          <span
+            style={{
+              background: '#059669',
+              color: '#FFFFFF',
+              fontSize: '10px',
+              fontWeight: 600,
+              padding: '2px 7px',
+              borderRadius: '4px',
+            }}
+          >
+            Drop image into shape
+          </span>
+        </div>
+      )}
       {isEditingText && isTextLike ? (
         <div
           onPointerDown={(e) => {
@@ -894,6 +1020,7 @@ export default function EditableCanvasElement({
             }
           }}
           style={{
+            position: 'relative',
             width: '100%',
             height: '100%',
             fontFamily: s.fontFamily || "'DM Sans', 'Noto Sans Devanagari', sans-serif",
@@ -908,10 +1035,13 @@ export default function EditableCanvasElement({
             lineHeight: s.lineHeight ?? 1.5,
             letterSpacing: s.letterSpacing ? `${s.letterSpacing}px` : undefined,
             padding: `${s.padding ?? 4}px`,
-            borderRadius: s.borderRadius || '0px',
-            border: s.borderWidth
-              ? `${s.borderWidth}px ${s.borderStyle || 'solid'} ${s.borderColor || '#CBD5E1'}`
-              : undefined,
+            borderRadius: editBorderRadius,
+            border:
+              editBorderProps.width && !editBorderOverlay
+                ? `${editBorderProps.width}px ${editBorderProps.borderStyle} ${editBorderProps.color}`
+                : undefined,
+            outline: editBorderProps.outlineCss,
+            outlineOffset: editBorderProps.outlineWidth > 0 ? `${editBorderProps.outlineOffset}px` : undefined,
             boxShadow: textEffects.boxShadow || 'inset 0 0 0 1px rgba(91, 59, 140, 0.28)',
             filter: textEffects.layerBlurFilter,
             mixBlendMode: s.mixBlendMode && s.mixBlendMode !== 'normal' ? s.mixBlendMode : undefined,
@@ -944,8 +1074,15 @@ export default function EditableCanvasElement({
             onBlur={handleTextBlur}
             onPointerDown={(e) => e.stopPropagation()}
             className="doc-editable-rich focus:outline-none"
-            style={{ width: '100%', minHeight: '1em', cursor: 'text' }}
+            style={{
+              width: '100%',
+              minHeight: '1em',
+              cursor: 'text',
+              ...(textGradStyle || {}),
+              caretColor: s.color || '#1E293B',
+            }}
           />
+          {editBorderOverlay && <div style={editBorderOverlay} />}
           <div
             style={{
               position: 'absolute',
@@ -968,8 +1105,27 @@ export default function EditableCanvasElement({
         <StaticElementVisual element={element} />
       )}
 
+      {isEditingPoints && (
+        <VectorPointEditor
+          element={element}
+          zoom={zoom}
+          pointToolMode={pointToolMode}
+          selectedPointIds={selectedPointIds}
+          selectedSegmentIndex={selectedSegmentIndex}
+          onChangeSelection={(nodeIds, segIdx) =>
+            onPointSelectionChange?.(element.id, nodeIds, segIdx)
+          }
+          onUpdateElement={onUpdate}
+          onCaptureSnapshot={onCaptureSnapshot}
+          onFinishEditingPoints={() => {
+            setLocalEditingPoints(false);
+            onEditingPointsChange?.(element.id, false);
+          }}
+        />
+      )}
+
       {/* Selection Handles, Rotation Handle & Dimensions Tag */}
-      {isSelected && !isMultiSelected && !isEditingText && (
+      {isSelected && !isMultiSelected && !isEditingText && !isEditingPoints && (
         <>
           <div
             className="position-absolute d-flex align-items-center gap-1 px-1.5 py-0.5 text-white rounded shadow-sm"
